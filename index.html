@@ -6,37 +6,272 @@
 <meta name="theme-color" content="#14102e">
 <title>ARENA CLASH</title>
 <script>
-/* =====================================================================
-   FIREBASE AYARLARI: Online oyun için burayı doldurun.
-   Boş bırakılırsa Yerel Oyun yine çalışır.
-   1) console.firebase.google.com > Proje oluştur > Web uygulaması ekle
-   2) Authentication > Sign-in method > Anonymous: ETKİN
-   3) Realtime Database oluştur > Rules sekmesine aşağıdaki kuralları yapıştır
-   4) Authentication > Settings > Authorized domains: KULLANICI.github.io ekle
-   ===================================================================== */
-
-/* ---------- REALTIME DATABASE KURALLARI ----------
-{
- "rules": {
-  "rooms": {
-   "$code": {
-    ".read": "auth != null",
-    ".write": "auth != null && !newData.exists() && data.child('host').val() === auth.uid",
-    "host":  { ".write": "auth != null && newData.exists() && (!data.exists() || data.val() === auth.uid || (newData.val() === auth.uid && root.child('rooms/'+$code+'/players/'+auth.uid).exists() && (root.child('rooms/'+$code+'/players/'+data.val()+'/online').val() !== true || root.child('rooms/'+$code+'/players/'+data.val()+'/away').val() === true)))" },
-    "meta":  { ".write": "auth != null && root.child('rooms/'+$code+'/host').val() === auth.uid" },
-    "match": { ".write": "auth != null && root.child('rooms/'+$code+'/host').val() === auth.uid" },
-    "state": { ".write": "auth != null && root.child('rooms/'+$code+'/host').val() === auth.uid" },
-    "slots": { "$s": {
-      ".write": "auth != null && ((!data.exists() && newData.val() === auth.uid) || (data.val() === auth.uid && !newData.exists()) || (data.val() === auth.uid && newData.val() === auth.uid) || root.child('rooms/'+$code+'/host').val() === auth.uid)",
-      ".validate": "$s === '0' || $s === '1' || ($s === '2' && root.child('rooms/'+$code+'/meta/max').val() >= 3) || ($s === '3' && root.child('rooms/'+$code+'/meta/max').val() >= 4) || ($s === '4' && root.child('rooms/'+$code+'/meta/max').val() >= 5) || ($s === '5' && root.child('rooms/'+$code+'/meta/max').val() >= 6)"
-    } },
-    "players": { "$uid": { ".write": "auth != null && (auth.uid === $uid || root.child('rooms/'+$code+'/host').val() === auth.uid)" } },
-    "inputs":  { "$uid": { ".write": "auth != null && (auth.uid === $uid || root.child('rooms/'+$code+'/host').val() === auth.uid)" } }
-   }
-  }
- }
+/* ================= ONLINE (PeerJS / WebRTC, ayar gerektirmez) ================= */
+const PREFIX="arenaclash-tr-v1-";
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function myId(){
+  let id;try{id=sessionStorage.getItem("ac_uid")}catch(e){}
+  if(!id){id="u"+Math.random().toString(36).slice(2,11);try{sessionStorage.setItem("ac_uid",id)}catch(e){}}
+  return id;
 }
---------------------------------------------------- */
+const Net={
+  uid:myId(),peer:null,conn:null,conns:{},ref:null,code:null,host:null,players:{},known:{},meta:{},inputs:{},
+  connected:true,recovering:false,gen:0,last:0,lastSend:"",lastPing:0,
+  get isHost(){return !!this.ref&&this.host===this.uid},
+  configured(){return true},
+  load(){
+    if(window.Peer)return Promise.resolve();
+    return new Promise((ok,no)=>{
+      const s=document.createElement("script");s.src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
+      s.onload=ok;s.onerror=()=>{s.remove();no(new Error("Bağlantı kütüphanesi yüklenemedi. İnterneti kontrol edin."))};
+      document.head.appendChild(s);
+    });
+  },
+  open(id){
+    return new Promise((ok,no)=>{
+      const p=id?new Peer(id):new Peer();
+      const fail=e=>{clearTimeout(t);p.destroy();no(e)};
+      const t=setTimeout(()=>fail(new Error("Eşleştirme sunucusuna ulaşılamadı.")),10000);
+      p.once("error",fail);
+      p.once("open",()=>{clearTimeout(t);p.off("error",fail);p.on("error",e=>console.warn(e.type));ok(p)});
+    });
+  },
+  /* Oda sahibine bağlan ve odaya kabul edil */
+  connectTo(peer,code,name){
+    return new Promise((ok,no)=>{
+      const conn=peer.connect(PREFIX+code,{reliable:true,serialization:"json"});
+      const fail=(msg,final)=>{clearTimeout(t);peer.off("error",onErr);conn.close();const e=new Error(msg);e.final=final;no(e)};
+      const onErr=e=>{if(e.type==="peer-unavailable")fail("Oda bulunamadı.")};
+      const t=setTimeout(()=>fail("Oda sahibine bağlanılamadı. Başka bir ağ deneyin."),9000);
+      peer.on("error",onErr);
+      conn.once("open",()=>conn.send({k:"join",uid:this.uid,name}));
+      conn.once("data",d=>{
+        if(d.k!=="welcome")return fail(d.msg||"Katılım reddedildi.",true);
+        clearTimeout(t);peer.off("error",onErr);ok({conn,data:d});
+      });
+    });
+  },
+  async create(name,max,rounds){
+    await this.load();
+    const A="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    for(let n=0;n<6;n++){
+      let code="";for(let i=0;i<6;i++)code+=A[irnd(A.length)];
+      let peer;try{peer=await this.open(PREFIX+code)}catch(e){if(e.type==="unavailable-id")continue;throw e}
+      this.host=this.uid;this.meta={max,rounds};
+      this.players={[this.uid]:{name,slot:0,ready:false,online:true,seen:Date.now()}};
+      this.known=this.copy(this.players);
+      this.hostSetup(peer);this.enter(code);return;
+    }
+    throw new Error("Oda oluşturulamadı, tekrar deneyin.");
+  },
+  async join(code,name){
+    await this.load();
+    const peer=await this.open();
+    let r;try{r=await this.connectTo(peer,code,name)}catch(e){peer.destroy();throw e}
+    this.peer=peer;this.known={};this.players={};this.host=r.data.host;
+    this.enter(code);this.adopt(r.conn,r.data);
+  },
+  enter(code){
+    this.code=code;this.connected=true;this.lastSend="";
+    this.ref={
+      child:path=>({set:v=>this.write(path.split("/")[2],v)}),
+      update:o=>this.publish(o)
+    };
+    store.set("ac_room",code);App.enterOnline();
+  },
+  copy(o){return JSON.parse(JSON.stringify(o))},
+  write(field,v){
+    const me=this.players[this.uid];if(me)me[field]=v;
+    if(this.isHost)this.broadcast();
+    else{if(this.conn&&this.conn.open)this.conn.send({k:"set",f:field,v});App.lobby()}
+    return Promise.resolve();
+  },
+  publish(o){
+    if(this.isHost){
+      if("state" in o)App.onState(o.state);
+      if("match" in o)App.onMatch(o.match);
+      this.send(Object.assign({k:"sync"},o));
+    }
+    return Promise.resolve();
+  },
+  send(msg){
+    for(const id in this.conns){
+      const c=this.conns[id];if(!c.open)continue;
+      if(msg.k==="sync"&&!("match" in msg)&&c.dataChannel&&c.dataChannel.bufferedAmount>60000)continue;
+      c.send(msg);
+    }
+  },
+  notify(){
+    for(const id in this.known){
+      if(id===this.uid)continue;
+      const a=this.known[id],b=this.players[id];
+      if(!b)toast(a.name+" oyundan ayrıldı.");
+      else if(a.online&&!b.online)toast(b.name+" bağlantısı koptu.");
+      else if(!a.online&&b.online)toast(b.name+" yeniden bağlandı.");
+    }
+    this.known=this.copy(this.players);
+  },
+  broadcast(){
+    this.notify();
+    this.send({k:"room",players:this.players,meta:this.meta,host:this.host});
+    App.lobby();
+  },
+  /* ---------- oda sahibi ---------- */
+  hostSetup(peer){
+    this.peer=peer;this.conns={};this.conn=null;this.inputs={};
+    peer.on("connection",c=>this.accept(c,peer));
+    peer.on("error",e=>{if(this.peer===peer&&e.type==="unavailable-id")this.recover()});
+  },
+  accept(conn,peer){
+    let id=null;
+    conn.on("data",d=>{
+      if(this.peer!==peer||!d)return;
+      if(d.k==="join"){
+        const uid=String(d.uid);let p=this.players[uid];
+        const no=msg=>conn.send({k:"err",msg});
+        if(uid===this.uid)return no("Bu oyuncu zaten odada.");
+        if(!p){
+          if(App.match)return no("Maç devam ediyor. Bitince katılabilirsiniz.");
+          const used=Object.values(this.players).map(q=>q.slot);
+          let slot=0;while(used.includes(slot))slot++;
+          if(slot>=this.meta.max)return no("Oda dolu.");
+          p=this.players[uid]={name:String(d.name).slice(0,12),slot,ready:false};
+        }
+        const old=this.conns[uid];
+        if(old&&old!==conn&&old.open){old.send({k:"kick"});setTimeout(()=>old.close(),300)}
+        id=uid;this.conns[uid]=conn;p.online=true;p.seen=Date.now();delete this.inputs[uid];
+        conn.send({k:"welcome",host:this.host,meta:this.meta,players:this.players,match:App.match,state:App.state});
+        this.broadcast();return;
+      }
+      const p=this.players[id];
+      if(!p||this.conns[id]!==conn)return;
+      p.seen=Date.now();
+      if(!p.online){p.online=true;this.broadcast()}
+      if(d.k==="in")this.inputs[id]=d.q;
+      else if(d.k==="set"&&(d.f==="ready"||d.f==="away")){p[d.f]=!!d.v;this.broadcast()}
+      else if(d.k==="leave"){delete this.players[id];delete this.conns[id];delete this.inputs[id];this.broadcast()}
+    });
+    conn.on("close",()=>{
+      if(this.peer!==peer||this.conns[id]!==conn)return;
+      delete this.conns[id];
+      if(this.players[id]){this.players[id].online=false;this.broadcast()}
+    });
+  },
+  /* ---------- katılan oyuncu ---------- */
+  adopt(conn,data){
+    this.conn=conn;this.last=Date.now();this.connected=true;this.lastSend="";
+    conn.on("data",d=>{
+      if(this.conn!==conn)return;
+      this.last=Date.now();
+      if(d.k==="room")this.setRoom(d);
+      else if(d.k==="sync"){
+        if("state" in d)App.onState(d.state);
+        if("match" in d)App.onMatch(d.match);
+      }else if(d.k==="bye")this.recover(true);
+      else if(d.k==="kick"){this.detach();App.toMenu();toast("Bu oyuncu başka bir sekmede açıldı.")}
+    });
+    conn.on("close",()=>{if(this.conn===conn)this.recover()});
+    this.setRoom(data);
+    App.onState(data.state);App.onMatch(data.match);
+  },
+  setRoom(d){
+    this.players=d.players;this.meta=d.meta;this.host=d.host;
+    this.notify();App.lobby();
+  },
+  /* Bağlantı koptu: tekrar bağlan; oda sahibi yoksa sıradaki oyuncu devralır */
+  async recover(hostLeft){
+    if(this.recovering||!this.ref)return;
+    this.recovering=true;this.connected=false;App.sim=null;
+    $("net").style.display="block";
+    const gen=this.gen,code=this.code,oldHost=this.host,oldPeer=this.peer;
+    const me=this.players[this.uid]||{name:"Oyuncu"};
+    const order=Object.keys(this.players).filter(id=>id!==oldHost&&this.players[id].online)
+      .sort((a,b)=>this.players[a].slot-this.players[b].slot);
+    const rank=oldHost===this.uid?5:Math.max(0,order.indexOf(this.uid));
+    this.conn=null;this.peer=null;this.conns={};
+    if(oldPeer)oldPeer.destroy();
+    let reason="Odaya yeniden bağlanılamadı.";
+    for(let n=0;n<30;n++){
+      await wait(1200);
+      if(gen!==this.gen)return;
+      let peer;
+      try{
+        peer=await this.open();
+        const r=await this.connectTo(peer,code,me.name);
+        if(gen!==this.gen){peer.destroy();return}
+        this.peer=peer;this.recovering=false;$("net").style.display="none";
+        this.adopt(r.conn,r.data);return;
+      }catch(e){
+        if(peer)peer.destroy();
+        if(e.final){reason=e.message;break}
+      }
+      if(gen!==this.gen)return;
+      if(n>=rank*2+(hostLeft?0:2)){
+        try{
+          const p=await this.open(PREFIX+code);
+          if(gen!==this.gen){p.destroy();return}
+          this.promote(p,oldHost,hostLeft);return;
+        }catch(e){}
+      }
+    }
+    if(gen!==this.gen)return;
+    this.detach();store.del("ac_room");App.toMenu();toast(reason);
+  },
+  promote(peer,oldHost,hostLeft){
+    if(oldHost!==this.uid){
+      if(hostLeft)delete this.players[oldHost];
+      else if(this.players[oldHost])this.players[oldHost].online=false;
+    }
+    for(const id in this.players){
+      const p=this.players[id];p.seen=Date.now();
+      if(id!==oldHost||id===this.uid)p.online=true;
+    }
+    this.host=this.uid;this.recovering=false;this.connected=true;
+    $("net").style.display="none";
+    this.hostSetup(peer);this.known=this.copy(this.players);App.lobby();
+    toast("Artık oda sahibi sensin.");
+  },
+  sendInput(){
+    if(!this.ref||!this.connected||this.isHost||!this.conn||!this.conn.open)return;
+    const q=myInput(),s=JSON.stringify(q);
+    if(s!==this.lastSend){this.lastSend=s;this.conn.send({k:"in",q})}
+  },
+  watch(){
+    if(!this.ref||this.recovering)return;
+    const now=Date.now();
+    if(!this.isHost){
+      if(this.conn&&this.conn.open)this.conn.send({k:"ping"});
+      if(now-this.last>8000)this.recover();
+      return;
+    }
+    if(this.peer&&this.peer.disconnected&&!this.peer.destroyed)this.peer.reconnect();
+    this.send({k:"ping"});
+    let changed=false;
+    for(const id in this.players){
+      const p=this.players[id];
+      if(id===this.uid)continue;
+      if(p.online&&now-p.seen>8000){p.online=false;changed=true}
+      if(!App.match&&!p.online&&now-p.seen>20000){delete this.players[id];changed=true}
+    }
+    if(changed)this.broadcast();
+  },
+  detach(){
+    this.gen++;this.recovering=false;
+    const peer=this.peer;
+    this.peer=null;this.conn=null;this.conns={};this.ref=null;this.code=null;this.host=null;
+    this.players={};this.known={};this.inputs={};this.connected=true;
+    $("net").style.display="none";
+    if(peer)peer.destroy();
+  },
+  async leave(){
+    store.del("ac_room");
+    if(this.isHost)this.send({k:"bye"});
+    else if(this.conn&&this.conn.open)this.conn.send({k:"leave"});
+    await wait(250);
+    this.detach();
+  }
+};
+addEventListener("pagehide",()=>{if(Net.peer)Net.peer.destroy()});
 </script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
