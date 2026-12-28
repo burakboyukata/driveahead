@@ -2848,7 +2848,7 @@
       }
 
       drawShadow(ctx, x, y) {
-        const surface = this.arena.getSurfaceY(x);
+        const surface = this.arena.getSurfaceY(x, y);
         const height = Math.max(0, surface - y - 40);
         const strength = clamp(1 - height / 420, 0, 1);
         if (strength <= 0) return;
@@ -4215,7 +4215,7 @@
 
         for (let i = 0; i < this.confetti.items.length; i += 1) {
           const c = this.confetti.items[i];
-          if (c.life <= 0 || c.y > 900) continue;
+          if (c.life <= 0 || c.y > 1400) continue;
           ctx.globalAlpha = clamp(c.life, 0, 1);
           ctx.fillStyle = c.color;
           ctx.fillRect(c.x, c.y, 12, 3 + Math.abs(Math.sin(c.phase)) * 8);
@@ -5853,6 +5853,290 @@
       }
     }
 
+ 	    /* =====================================================================
+     * Haritalar — yeni harita eklemek için MAPS'e bir kayıt ekleyin
+     * ===================================================================== */
+    const ARENA_V2 = Object.freeze({
+      width: 2400, height: 1350, floorY: 1210, wallThickness: 40, spawnX: 180,
+      // Sol taraf verilir; sağ taraf otomatik aynalanır
+      platform: { x1: 420, x2: 840, height: 190, thickness: 18 },
+      bump: { x1: 280, x2: 400, top: 30, height: 22 },
+      mound: { x1: 900, height: 170, run: 270 },
+      floorMaterial: 'concrete',
+      theme: {
+        sky: ['#090d22', '#252055', '#7a3f6d'],
+        far: '#1b1a3d', near: '#12132c',
+        floor: ['#4f5578', '#181a2e'], wall: ['#57679c', '#242c4c'],
+        ceiling: ['#161b34', '#38446c'], ramp: ['#8a6f8c', '#352f4a'],
+        platform: ['#7187bd', '#2a345c'],
+        trim: '#ffc247', deck: '#5ee6d0', edge: '#a4b4ea'
+      }
+    });
+
+    class MapArena extends Arena {
+      constructor(map, materials) {
+        // deck/mound yalnızca üst sınıfın kurucusu için; geometri aşağıda değiştirilir
+        super({ width: map.width, height: map.height, floorY: map.floorY,
+          wallThickness: map.wallThickness, spawnX: map.spawnX,
+          deck: CONFIG.arena.deck, mound: CONFIG.arena.mound }, materials);
+        this.map = map;
+        this.shapes = this.createShapes(materials);
+        this.colliders = Object.freeze(this.shapes.map((shape) => new Collider(shape)));
+        this.spawnPoints = Object.freeze([map.spawnX, map.width - map.spawnX].map((x, i) =>
+          Object.freeze({ x, surfaceY: map.floorY, label: `spawn ${i + 1} (${x})` })));
+        this.mapCache = null;
+        this.mapScale = 0;
+      }
+
+      createShapes(materials) {
+        const { width: W, height: H, floorY: F, wallThickness: T, platform: p, bump: b, mound: m } = this.map;
+        const out = 200;
+        const rect = (x1, y1, x2, y2) => [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+        const shape = (id, kind, material, points, hidden = [], corners = []) =>
+          ({ id, kind, material, points, hidden, corners });
+        const bump = (id, x1) => {
+          const length = b.x2 - b.x1;
+          const side = (length - b.top) / 2;
+          return shape(id, 'ramp', materials.ramp, [[x1, F], [x1 + side, F - b.height],
+            [x1 + length - side, F - b.height], [x1 + length, F]], [3], [1, 2]);
+        };
+        const deck = (id, x1, x2) => shape(id, 'platform', materials.deckPlate,
+          rect(x1, F - p.height, x2, F - p.height + p.thickness), [], [0, 1, 2, 3]);
+        return [
+          shape('zemin', 'floor', materials[this.map.floorMaterial], rect(-out, F, W + out, H + out), [1, 2, 3]),
+          shape('sol-duvar', 'wall', materials.bumper, rect(-out, T, T, F), [0, 2, 3]),
+          shape('sag-duvar', 'wall', materials.bumper, rect(W - T, T, W + out, F), [0, 1, 2]),
+          shape('tavan', 'ceiling', materials.steel, rect(-out, -out, W + out, T), [0, 1, 3]),
+          shape('orta-rampa', 'ramp', materials.ramp, [[m.x1, F], [m.x1 + m.run, F - m.height],
+            [W - m.x1 - m.run, F - m.height], [W - m.x1, F]], [3], [1, 2]),
+          deck('sol-platform', p.x1, p.x2),
+          deck('sag-platform', W - p.x2, W - p.x1),
+          bump('sol-tumsek', b.x1),
+          bump('sag-tumsek', W - b.x2)
+        ];
+      }
+
+      /** fromY verilirse, o yüksekliğin üstündeki yüzeyler sayılmaz (gölge için) */
+      getSurfaceY(x, fromY = -Infinity) {
+        let surface = this.floorY;
+        for (const collider of this.colliders) {
+          if (collider.kind === 'ceiling' || collider.kind === 'wall') continue;
+          for (const edge of collider.edges) {
+            if (!edge.active || edge.ny >= 0) continue;
+            const u = (x - edge.ax) / edge.tx;
+            if (u < 0 || u > edge.length) continue;
+            const y = edge.ay + edge.ty * u;
+            if (y >= fromY) surface = Math.min(surface, y);
+          }
+        }
+        return surface;
+      }
+
+      paintMap(scale) {
+        const { width: W, height: H, floorY: F, theme, platform: p } = this.map;
+        const canvas = this.mapCache || document.createElement('canvas');
+        canvas.width = Math.ceil(W * scale);
+        canvas.height = Math.ceil(H * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        const gradient = (y1, y2, colors) => {
+          const g = ctx.createLinearGradient(0, y1, 0, y2);
+          colors.forEach((c, i) => g.addColorStop(i / (colors.length - 1), c));
+          return g;
+        };
+        const line = (x1, y1, x2, y2, color, size) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = size;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+        };
+
+        // Gökyüzü, yıldızlar, ay
+        ctx.fillStyle = gradient(0, F, theme.sky);
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = 'rgba(255,255,255,.55)';
+        for (let i = 0; i < 110; i += 1) {
+          ctx.fillRect((i * 397) % W, 60 + ((i * 211) % 560), 1 + (i % 3), 1 + (i % 3));
+        }
+        const moon = ctx.createRadialGradient(W / 2, 430, 20, W / 2, 430, 420);
+        moon.addColorStop(0, 'rgba(255,214,170,.55)');
+        moon.addColorStop(0.2, 'rgba(255,150,140,.2)');
+        moon.addColorStop(1, 'rgba(255,150,140,0)');
+        ctx.fillStyle = moon;
+        ctx.fillRect(0, 0, W, F);
+
+        // İki katmanlı silüet (simetrik)
+        for (const [color, base, step] of [[theme.far, 320, 110], [theme.near, 190, 150]]) {
+          for (let x = 0, i = 0; x < W / 2; x += step, i += 1) {
+            const h = base + ((i * 73) % 170) - 60;
+            for (const left of [x, W - x - step + 12]) {
+              ctx.fillStyle = color;
+              ctx.fillRect(left, F - h, step - 12, h);
+              ctx.fillStyle = 'rgba(255,205,120,.22)';
+              for (let y = F - h + 22; y < F - 30; y += 38) ctx.fillRect(left + 18 + (i % 3) * 22, y, 10, 14);
+            }
+          }
+        }
+
+        // Yazı ve platform gölgeleri
+        ctx.textAlign = 'center';
+        ctx.font = '900 92px system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(255,255,255,.09)';
+        ctx.fillText('DRIVE CLASH', W / 2, 500);
+        for (const x of [p.x1, W - p.x2]) {
+          const top = F - p.height;
+          ctx.fillStyle = gradient(top, F, ['rgba(0,0,0,.45)', 'rgba(0,0,0,0)']);
+          ctx.fillRect(x, top, p.x2 - p.x1, p.height);
+          line(x + 30, 40, x + 30, top, 'rgba(164,180,234,.14)', 5);
+          line(x + p.x2 - p.x1 - 30, 40, x + p.x2 - p.x1 - 30, top, 'rgba(164,180,234,.14)', 5);
+        }
+
+        // Çarpışma şekilleri: çizilen her şey katıdır
+        this.shapes.forEach((shape, index) => {
+          const { kind, points } = shape;
+          const ys = points.map((point) => point[1]);
+          ctx.beginPath();
+          points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+          ctx.closePath();
+          ctx.fillStyle = gradient(Math.max(0, Math.min(...ys)), Math.min(H, Math.max(...ys)), theme[kind]);
+          ctx.fill();
+          const color = kind === 'platform' ? theme.deck
+            : kind === 'floor' || kind === 'ramp' ? theme.trim : theme.edge;
+          this.colliders[index].edges.forEach((edge) => {
+            if (!edge.active) return;
+            const bx = edge.ax + edge.tx * edge.length;
+            const by = edge.ay + edge.ty * edge.length;
+            line(edge.ax, edge.ay, bx, by, 'rgba(0,0,0,.35)', 12);
+            line(edge.ax, edge.ay, bx, by, color, 5);
+          });
+        });
+
+        // Zemin dokusu
+        for (let x = 0; x < W; x += 80) {
+          line(x + 40, F + 18, x, F + 62, 'rgba(255,194,71,.22)', 10);
+          line(x, F + 80, x, H, 'rgba(255,255,255,.05)', 3);
+        }
+        // Rampa yön okları (yokuş yukarı)
+        const m = this.map.mound;
+        const angle = Math.atan2(m.height, m.run);
+        for (const side of [1, -1]) {
+          ctx.save();
+          ctx.translate(side === 1 ? m.x1 : W - m.x1, F);
+          ctx.scale(side, 1);
+          ctx.rotate(-angle);
+          for (let d = 80; d <= 220; d += 70) {
+            line(d, 14, d + 22, 30, theme.trim, 7);
+            line(d + 22, 30, d, 46, theme.trim, 7);
+          }
+          ctx.restore();
+        }
+        this.mapCache = canvas;
+        this.mapScale = scale;
+      }
+
+      draw(ctx, pixelScale, time, detail = 2) {
+        const scale = Math.min(pixelScale, 4096 / this.width);
+        if (!this.mapCache || Math.abs(scale - this.mapScale) > 0.001) this.paintMap(scale);
+        ctx.drawImage(this.mapCache, 0, 0, this.width, this.height);
+        if (detail < 1) return;
+        ctx.save();
+        ctx.fillStyle = this.map.theme.trim;
+        ctx.globalAlpha = 0.5 + 0.4 * Math.sin(time * 3);
+        for (const x of [20, this.width - 20]) {
+          for (const y of [400, 700, 1000]) ctx.fillRect(x - 6, y, 12, 34);
+        }
+        ctx.restore();
+      }
+    }
+
+    const MAPS = Object.freeze({
+      factory: {
+        name: CONFIG.arenas[0].name,
+        description: CONFIG.arenas[0].description,
+        create: (materials) => new Arena(CONFIG.arena, materials)
+      },
+      arena_v2: {
+        name: 'GECE ARENASI V2',
+        description: 'Geniş zemin, orta rampa, altından geçilen yan platformlar.',
+                create: (materials) => new MapArena(ARENA_V2, materials)
+      },
+      death_arena: {
+        name: 'DEATH ARENA',
+        description: 'Fırlatma pedleri, saldırı rampaları, hareketli platform. Köşelerde kafaya ölümcül dikenler.',
+        create: (materials) => new DeathArena(DEATH_ARENA, materials)
+      }
+      
+    });
+
+    // Harita değişince kamerayı yeniden sığdırmak için son ekran ölçüsü saklanır
+    const baseCameraFit = Camera.prototype.fit;
+    Camera.prototype.fit = function fit(bounds, width, height, padding) {
+      this.lastFit = [width, height, padding];
+      baseCameraFit.call(this, bounds, width, height, padding);
+    };
+
+    function applyMap(game, id) {
+      if (!Object.prototype.hasOwnProperty.call(MAPS, id)) return false;
+      if (game.mapId === id) return true;
+      if (game.active) return false;
+      const { config } = game;
+      const map = MAPS[id];
+      const arena = map.create(config.materials);
+      const height = Car.getRideHeight(config.vehicle, config.physics.gravity.y) + config.vehicle.dropHeight;
+      game.mapId = id;
+      game.arena = arena;
+      game.scene.arena = arena;
+      game.collisions.setStaticGeometry(arena.colliders);
+      game.cars.forEach((car, i) => {
+        car.spawn = Object.freeze(arena.getSpawnPoint(config.players[i].spawnIndex, height));
+      });
+      for (const view of game.views) view.arena = arena;
+      if (game.camera.lastFit) game.camera.fit(arena.bounds, ...game.camera.lastFit);
+      game.resetRound();
+
+      document.getElementById('arena-name').textContent = map.name;
+      document.getElementById('arena-description').textContent = map.description;
+      for (const button of document.querySelectorAll('.dc-map')) button.textContent = `HARİTA: ${map.name}`;
+      const preview = document.getElementById('arena-preview');
+      const ctx = preview.getContext('2d');
+      const scale = preview.width / arena.width;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, preview.width, preview.height);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      map.create(config.materials).draw(ctx, scale, 0, 2);
+      return true;
+    }
+
+    function setupMaps(game, online) {
+      const ids = Object.keys(MAPS);
+      const makeButton = () => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'dc-map';
+        return button;
+      };
+      const next = () => applyMap(game, ids[(ids.indexOf(game.mapId) + 1) % ids.length]);
+
+      const local = makeButton();
+      document.querySelector('.arena-card').appendChild(local);
+      local.addEventListener('click', () => { if (!online.role) next(); });
+
+      const lobby = makeButton();
+      document.querySelector('[data-screen="lobby"] .content').appendChild(lobby);
+      lobby.addEventListener('click', () => {
+        if (online.role !== 'host' || online.inMatch) return;
+        next();
+        online.ping();
+      });
+      const renderStatus = online.renderStatus.bind(online);
+      online.renderStatus = () => {
+        renderStatus();
+        lobby.disabled = online.role !== 'host';
+      };
+      applyMap(game, 'death_arena');
+    }
     /* =====================================================================
      * Başlatma
      * ===================================================================== */
@@ -5895,7 +6179,7 @@
         'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'
       ],
       prefix: 'driveclash-v2-',
-      protocol: 2,
+      protocol: 5,
       alphabet: 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
       openMs: 15000,          // eşleştirme sunucusu
       connectMs: 20000,       // host'a bağlanma
@@ -6476,7 +6760,7 @@
       }
       ping() {
         this.lastPing = performance.now();
-        this.send('ping', { ts: this.lastPing, ready: this.ready, m: this.inMatch });
+        this.send('ping', { ts: this.lastPing, ready: this.ready, m: this.inMatch, map: this.game.mapId });
       }
       receive(message) {
         const now = performance.now();
@@ -6503,6 +6787,7 @@
           this.rejoins = 0;
           this.pending?.();
         } else if (k === 'ping') {
+	  if (!host && !this.inMatch) applyMap(this.game, message.map);
           this.peerReady = message.ready === true;
           this.send('pong', { ts: message.ts });
           if (!host && this.inMatch && message.m === false) this.toLobby();
@@ -6609,6 +6894,7 @@
         const round = (value) => Math.round(value * 1000) / 1000;
         this.lastSnapshot = performance.now();
         this.send('snap', {
+	  map: this.game.mapId,
           t: Math.round(this.lastSnapshot), g: this.generation,
           s: state.current, r: state.resumeState || state.current,
           tm: round(match.timer), go: round(match.goTimer), n: match.round,
@@ -6641,6 +6927,7 @@
         if (this.latest && snapshot.t <= this.latest.t) return;
         if (!this.inMatch) {
           if (this.game.active) return;
+	  if (!applyMap(this.game, snapshot.map)) return;
           this.clearPlayback();
           this.inMatch = true;
           this.app.startMatch();
@@ -6841,8 +7128,800 @@
         });
       }
     }
-    new OnlineSession(app, game);
 
+	    /* =====================================================================
+     * DEATH ARENA
+     * ===================================================================== */
+    const DEATH_ARENA = Object.freeze({
+      width: 2000, height: 1100, floorY: 980, wallThickness: 40, spawnX: 560,
+      platform: { end: 220, height: 170, thickness: 20 },
+      spikeEnd: 190,
+      pad: { x: 445, half: 25, speed: 900 },
+      mover: { width: 220, height: 240, thickness: 20, range: 180, rate: 0.7, step: 2 }
+    });
+
+    class DeathArena extends MapArena {
+      constructor(map, materials) {
+        super(map, materials);
+        const { width: W, floorY: F, mover: m } = map;
+        const base = this.colliders;
+        const top = F - m.height;
+        // Hareketli platformun tüm konumları bir kez üretilir; oyun sırasında nesne oluşmaz
+        const count = Math.round((2 * m.range) / m.step) + 1;
+        this.lists = Array.from({ length: count }, (_, i) => {
+          const x = W / 2 - m.range + i * m.step;
+          return Object.freeze([...base, new Collider({
+            id: 'hareketli', kind: 'platform', material: materials.deckPlate,
+            points: [[x - m.width / 2, top], [x + m.width / 2, top],
+              [x + m.width / 2, top + m.thickness], [x - m.width / 2, top + m.thickness]],
+            hidden: [], corners: [0, 1, 2, 3]
+          })]);
+        });
+        this.probe = { x: 0, y: 0 };
+        this.setClock(0);
+      }
+
+      setClock(clock) {
+        const { width: W, mover: m } = this.map;
+        this.clock = clock;
+        const offset = Math.sin(clock * m.rate) * m.range;
+        const index = Math.round((offset + m.range) / m.step);
+        this.moverX = W / 2 - m.range + index * m.step;
+        this.colliders = this.lists[index];
+      }
+
+      createShapes(materials) {
+        const { width: W, height: H, floorY: F, wallThickness: T, platform: p, spikeEnd: s } = this.map;
+        const out = 200;
+        const rect = (x1, y1, x2, y2) => [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+        const shape = (id, kind, material, points, hidden = [], corners = []) =>
+          ({ id, kind, material, points, hidden, corners });
+        const top = F - p.height;
+        return [
+          shape('zemin', 'floor', materials.concrete, rect(-out, F, W + out, H + out), [1, 2, 3]),
+          shape('sol-duvar', 'wall', materials.bumper, rect(-out, T, T, F), [0, 2, 3]),
+          shape('sag-duvar', 'wall', materials.bumper, rect(W - T, T, W + out, F), [0, 1, 2]),
+          shape('tavan', 'ceiling', materials.steel, rect(-out, -out, W + out, T), [0, 1, 3]),
+          shape('sol-diken', 'ramp', materials.steel,
+            [[T, F], [T, F - 14], [s - 14, F - 14], [s, F]], [0, 3], [2]),
+          shape('sag-diken', 'ramp', materials.steel,
+            [[W - s, F], [W - s + 14, F - 14], [W - T, F - 14], [W - T, F]], [2, 3], [1]),
+          shape('sol-rampa', 'ramp', materials.ramp,
+            [[660, F], [790, F - 65], [815, F - 65], [895, F]], [3], [1, 2]),
+          shape('sag-rampa', 'ramp', materials.ramp,
+            [[W - 895, F], [W - 815, F - 65], [W - 790, F - 65], [W - 660, F]], [3], [1, 2]),
+          shape('orta-tumsek', 'ramp', materials.ramp,
+            [[965, F], [988, F - 20], [1012, F - 20], [1035, F]], [3], [1, 2]),
+          shape('sol-platform', 'platform', materials.deckPlate,
+            rect(T, top, p.end, top + p.thickness), [3], [1, 2]),
+          shape('sag-platform', 'platform', materials.deckPlate,
+            rect(W - p.end, top, W - T, top + p.thickness), [1], [0, 3])
+        ];
+      }
+
+      headInSpikes(car) {
+        const head = car.hull[car.hull.length - 1];
+        const point = car.localToWorld(head.x, head.y, this.probe);
+        const { width: W, floorY: F, spikeEnd } = this.map;
+        return point.y + head.radius >= F - 18 && (point.x < spikeEnd || point.x > W - spikeEnd);
+      }
+
+      stripes(ctx, x, y, width, height) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, width, height);
+        ctx.clip();
+        ctx.fillStyle = '#f2c21b';
+        ctx.fillRect(x, y, width, height);
+        ctx.fillStyle = '#15161a';
+        for (let s = x - height; s < x + width; s += 28) {
+          ctx.beginPath();
+          ctx.moveTo(s, y + height);
+          ctx.lineTo(s + height, y);
+          ctx.lineTo(s + height + 14, y);
+          ctx.lineTo(s + 14, y + height);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      paintMap(scale) {
+        const { width: W, height: H, floorY: F, wallThickness: T, spikeEnd, mover } = this.map;
+        const canvas = this.mapCache || document.createElement('canvas');
+        canvas.width = Math.ceil(W * scale);
+        canvas.height = Math.ceil(H * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        const gradient = (y1, y2, a, b) => {
+          const g = ctx.createLinearGradient(0, y1, 0, y2);
+          g.addColorStop(0, a);
+          g.addColorStop(1, b);
+          return g;
+        };
+        ctx.fillStyle = gradient(0, F, '#0b0c11', '#3a1c1c');
+        ctx.fillRect(0, 0, W, H);
+        // Arka plan: sütunlar, borular, dişliler
+        for (let x = 90; x < W; x += 260) {
+          ctx.fillStyle = 'rgba(70,76,92,.28)';
+          ctx.fillRect(x, T, 46, F - T);
+          ctx.fillStyle = 'rgba(150,160,180,.18)';
+          for (let y = 90; y < F; y += 70) ctx.fillRect(x + 8, y, 30, 5);
+        }
+        ctx.strokeStyle = 'rgba(95,102,122,.28)';
+        ctx.lineWidth = 24;
+        for (const y of [190, 470]) {
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(W, y);
+          ctx.stroke();
+        }
+        for (const [x, y, r] of [[380, 380, 120], [W - 380, 380, 120], [W / 2, 300, 170]]) {
+          ctx.strokeStyle = 'rgba(120,128,150,.2)';
+          ctx.lineWidth = 26;
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, TAU);
+          ctx.stroke();
+          ctx.lineWidth = 34;
+          ctx.setLineDash([26, 30]);
+          ctx.beginPath();
+          ctx.arc(x, y, r + 24, 0, TAU);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.textAlign = 'center';
+        ctx.font = '900 110px system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(255,80,60,.13)';
+        ctx.fillText('DEATH ARENA', W / 2, 540);
+        // Hareketli platformun rayı
+        ctx.fillStyle = 'rgba(242,194,27,.25)';
+        ctx.fillRect(W / 2 - mover.range - mover.width / 2, F - mover.height + 8,
+          2 * mover.range + mover.width, 4);
+        // Katı şekiller
+        this.shapes.forEach((shape, index) => {
+          ctx.beginPath();
+          shape.points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+          ctx.closePath();
+          ctx.fillStyle = gradient(shape.kind === 'floor' ? F : F - 180,
+            shape.kind === 'floor' ? H : F, '#59606f', '#20232c');
+          ctx.fill();
+          for (const edge of this.colliders[index].edges) {
+            if (!edge.active) continue;
+            ctx.strokeStyle = shape.kind === 'wall' ? '#8b2f2f' : '#aab3c6';
+            ctx.lineWidth = 6;
+            ctx.beginPath();
+            ctx.moveTo(edge.ax, edge.ay);
+            ctx.lineTo(edge.ax + edge.tx * edge.length, edge.ay + edge.ty * edge.length);
+            ctx.stroke();
+          }
+        });
+        this.stripes(ctx, 0, F + 8, W, 24);
+        const p = this.map.platform;
+        for (const x of [T, W - p.end]) {
+          this.stripes(ctx, x, F - p.height + 6, p.end - T, p.thickness - 8);
+        }
+        // Dikenler
+        for (const start of [T, W - spikeEnd + 10]) {
+          for (let x = start; x < start + spikeEnd - T - 16; x += 22) {
+            ctx.fillStyle = '#e4e8f0';
+            ctx.beginPath();
+            ctx.moveTo(x, F - 10);
+            ctx.lineTo(x + 10, F - 30);
+            ctx.lineTo(x + 20, F - 10);
+            ctx.fill();
+            ctx.fillStyle = '#e8402c';
+            ctx.beginPath();
+            ctx.moveTo(x + 6, F - 22);
+            ctx.lineTo(x + 10, F - 30);
+            ctx.lineTo(x + 14, F - 22);
+            ctx.fill();
+          }
+        }
+        this.mapCache = canvas;
+        this.mapScale = scale;
+      }
+
+      draw(ctx, pixelScale, time, detail = 2) {
+        const scale = Math.min(pixelScale, 4096 / this.width);
+        if (!this.mapCache || Math.abs(scale - this.mapScale) > 0.001) this.paintMap(scale);
+        ctx.drawImage(this.mapCache, 0, 0, this.width, this.height);
+        const { width: W, floorY: F, pad, mover: m } = this.map;
+        const top = F - m.height;
+        ctx.save();
+        // Hareketli platform
+        ctx.fillStyle = '#505768';
+        ctx.fillRect(this.moverX - m.width / 2, top, m.width, m.thickness);
+        this.stripes(ctx, this.moverX - m.width / 2 + 8, top + 6, m.width - 16, m.thickness - 9);
+        ctx.fillStyle = '#c3cbdd';
+        ctx.fillRect(this.moverX - m.width / 2, top, m.width, 4);
+        // Fırlatma pedleri
+        const pulse = 0.5 + 0.5 * Math.sin(time * 6);
+        for (const x of [pad.x, W - pad.x]) {
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = '#35e0d0';
+          ctx.fillRect(x - pad.half - 8, F - 4, 2 * pad.half + 16, 8);
+          ctx.globalAlpha = 0.25 + 0.55 * pulse;
+          ctx.strokeStyle = '#35e0d0';
+          ctx.lineWidth = 5;
+          for (let i = 0; i < 2; i += 1) {
+            const y = F - 14 - i * 16 - pulse * 6;
+            ctx.beginPath();
+            ctx.moveTo(x - 18, y);
+            ctx.lineTo(x, y - 12);
+            ctx.lineTo(x + 18, y);
+            ctx.stroke();
+          }
+        }
+        // Uyarı ışıkları
+        const alarm = 0.35 + 0.65 * Math.abs(Math.sin(time * 3));
+        ctx.fillStyle = '#ff3b2f';
+        for (const [x, y] of [[20, 500], [W - 20, 500], [20, 700], [W - 20, 700],
+          [this.moverX, top + m.thickness + 8], [110, F - 135], [W - 110, F - 135]]) {
+          ctx.globalAlpha = alarm * 0.25;
+          fillCircle(ctx, x, y, 18, '#ff3b2f');
+          ctx.globalAlpha = alarm;
+          fillCircle(ctx, x, y, 7, '#ff3b2f');
+        }
+        // Hafif kıvılcımlar (nesne oluşturmaz)
+        if (detail > 1) {
+          ctx.fillStyle = '#ff9a3c';
+          for (let i = 0; i < 24; i += 1) {
+            const t = (time * (0.08 + (i % 5) * 0.015) + i * 0.137) % 1;
+            ctx.globalAlpha = 0.6 * (1 - t);
+            ctx.fillRect((i * 347) % W + Math.sin(time + i) * 14, F - t * 420, 3, 3);
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    function setupDeathArena(game, online) {
+      const active = () => (game.arena instanceof DeathArena ? game.arena : null);
+      const moveTo = (arena, clock) => {
+        arena.setClock(clock);
+        game.collisions.setStaticGeometry(arena.colliders);
+      };
+
+      // Hareketli platform ve pedler: yalnızca yerel oyun ve host simüle eder
+      const fixedUpdate = game.fixedUpdate;
+      game.fixedUpdate = (dt) => {
+        const arena = active();
+        if (arena && online.role !== 'guest' && game.match.physicsActive) {
+          moveTo(arena, arena.clock + dt);
+          if (game.match.controlsEnabled) {
+            const { width: W, floorY: F, pad } = arena.map;
+            for (const car of game.cars) {
+              const { x, y } = car.position;
+              const onPad = Math.abs(x - pad.x) < pad.half || Math.abs(x - (W - pad.x)) < pad.half;
+              if (onPad && y > F - 80 && car.groundedWheels > 0 && car.velocity.y > -100) {
+                car.velocity.y = -pad.speed;
+              }
+            }
+          }
+        }
+        fixedUpdate(dt);
+      };
+
+      const resetRound = game.resetRound;
+      game.resetRound = () => {
+        resetRound();
+        const arena = active();
+        if (arena) moveTo(arena, 0);
+      };
+
+      // Diken: yalnızca kafa değerse ölümcül, puan rakibe
+      const evaluate = game.judge.evaluate.bind(game.judge);
+      game.judge.evaluate = (cars, dt) => {
+        const verdicts = evaluate(cars, dt);
+        const arena = active();
+        if (!arena) return verdicts;
+        for (const car of cars) {
+          if (car.knockedOut || !arena.headInSpikes(car)) continue;
+          const rival = cars.find((other) => other !== car);
+          verdicts.push(Object.freeze({
+            time: game.judge.time, attackerId: rival.id, victimId: car.id, part: 'spike',
+            x: arena.probe.x, y: arena.probe.y, nx: 0, ny: -1, rvx: 0, rvy: 0,
+            closingSpeed: 0, pointSpeed: 0, alignment: 1, impulse: 0,
+            strength: 1, lethal: true, reason: 'diken'
+          }));
+        }
+        return verdicts;
+      };
+
+      const showResult = game.hud.showResult.bind(game.hud);
+      game.hud.showResult = (match) => {
+        showResult(match);
+        const arena = active();
+        if (!arena || match.result.draw) return;
+        const victim = game.cars.find((car) => car.id === match.result.victimId);
+        if (arena.headInSpikes(victim)) {
+          game.hud.elements.bannerSub.textContent = `${victim.name} dikenlere kafa attı`;
+        }
+      };
+
+      // Online: platform saati durum paketine eklenir
+      const send = online.send.bind(online);
+      online.send = (kind, data = {}) => {
+        const arena = active();
+        send(kind, kind === 'snap' && arena ? { ...data, mt: arena.clock } : data);
+      };
+      const applyCars = online.applyCars.bind(online);
+      online.applyCars = (a, b, f, extra) => {
+        applyCars(a, b, f, extra);
+        const arena = active();
+        if (arena && Number.isFinite(a.mt) && Number.isFinite(b.mt)) {
+          moveTo(arena, lerp(a.mt, b.mt, f) + extra);
+        }
+      };
+    }
+        /* =====================================================================
+     * RAUNT SAYACI + OVERTIME
+     * ===================================================================== */
+    const OVERTIME = Object.freeze({
+      roundDuration: 120,      // test için 10 yapabilirsin
+      enabled: true,
+      force: null,             // test için: 'saw', 'rising_lava', 'crusher', 'closing_walls', 'death_rain'
+      hazards: ['saw', 'rising_lava', 'crusher', 'closing_walls', 'death_rain'],
+      names: ['DEV TESTERE', 'YÜKSELEN LAV', 'HİDROLİK EZİCİ', 'KAPANAN DUVARLAR', 'ÖLÜM YAĞMURU'],
+      saw: { delay: 3, radius: 90, entry: 2, sweep: 0.55, lift: 270 },
+      rising_lava: { delay: 4, speed: 14, maxRise: 620 },
+      crusher: { delay: 1, width: 320, period: 5, warn: 1.8, down: 0.55, hold: 0.8, up: 1.2 },
+      closing_walls: { delay: 3, speed: 32, minHalfGap: 60 },
+      death_rain: { delay: 1, interval: 1.1, warn: 1.2, gravity: 1500, size: 90, linger: 1.5 }
+    });
+
+    // Aynı (tohum, sıra) her bilgisayarda aynı sayıyı verir
+    const hazardHash = (seed, i) => {
+      let h = Math.imul(seed ^ (i + 1), 2654435761);
+      h ^= h >>> 15;
+      h = Math.imul(h, 2246822519);
+      return (h ^ (h >>> 13)) >>> 0;
+    };
+
+    function surfaceAt(arena, x) {
+      // Death Arena'nın hareketli platformu hariç tutulur
+      const list = arena.lists ? arena.lists[0].slice(0, -1) : arena.colliders;
+      let surface = arena.floorY;
+      for (const collider of list) {
+        if (collider.kind === 'ceiling' || collider.kind === 'wall') continue;
+        for (const edge of collider.edges) {
+          if (!edge.active || edge.ny >= 0) continue;
+          const u = (x - edge.ax) / edge.tx;
+          if (u >= 0 && u <= edge.length) surface = Math.min(surface, edge.ay + edge.ty * u);
+        }
+      }
+      return surface;
+    }
+
+    /** Tehlikenin t anındaki hali. Fizik, ölüm ve çizim aynı veriyi kullanır. */
+    function hazardItems(type, t, seed, arena) {
+      const items = [];
+      const { width: W, height: H, floorY: F, wallThickness: T } = arena;
+      const c = OVERTIME[type];
+      if (type === 'saw') {
+        const k = t - c.delay;
+        if (k < 0) return [{ warn: true, x: W / 2, y: F, w: c.radius * 2 }];
+        const low = F - 70 - Math.max(0, Math.sin(k * 1.4)) * c.lift;
+        const x = W / 2 + (seed % 2 ? 1 : -1) * (W / 2 - 230) *
+          Math.sin(Math.max(0, k - c.entry) * c.sweep);
+        items.push({ style: 'saw', x, y: lerp(-c.radius, low, Math.min(1, k / c.entry)),
+          r: c.radius, solid: true, lethal: true, spin: k * 14 });
+      } else if (type === 'rising_lava') {
+        const rise = clamp((t - c.delay) * c.speed, 0, c.maxRise);
+        items.push({ style: 'lava', x1: -200, y1: F - rise, x2: W + 200, y2: H + 200,
+          solid: false, lethal: rise > 14, pad: -6 });
+      } else if (type === 'crusher') {
+        const k = t - c.delay;
+        if (k < 0) return items;
+        const cycle = Math.floor(k / c.period);
+        const p = k - cycle * c.period;
+        const x = W * [0.2, 0.35, 0.5, 0.65, 0.8][hazardHash(seed, cycle) % 5];
+        const park = T + 30;
+        const floor = F - 4;
+        const a = c.warn;
+        const b = a + c.down;
+        const d = b + c.hold;
+        let bottom = park;
+        if (p >= a && p < b) bottom = lerp(park, floor, ((p - a) / c.down) ** 2);
+        else if (p >= b && p < d) bottom = floor;
+        else if (p >= d && p < d + c.up) bottom = lerp(floor, park, (p - d) / c.up);
+        if (p < b) items.push({ warn: true, x, y: F, w: c.width });
+        items.push({ style: 'press', id: cycle, landed: p >= b && p < d,
+          x1: x - c.width / 2, y1: -200, x2: x + c.width / 2, y2: bottom,
+          solid: true, lethal: p >= a && p < b, below: bottom - 20, hidden: [0] });
+      } else if (type === 'closing_walls') {
+        const inset = clamp((t - c.delay) * c.speed, 0, W / 2 - T - c.minHalfGap);
+        const wall = (x1, x2, hidden) => ({ style: 'wall', x1, y1: -200, x2, y2: H + 200,
+          solid: true, lethal: inset > 4, hidden });
+        items.push(wall(-200, T + inset, [0, 2, 3]), wall(W - T - inset, W + 200, [0, 1, 2]));
+      } else if (type === 'death_rain') {
+        const k = t - c.delay;
+        if (k < 0) return items;
+        const last = Math.floor(k / c.interval);
+        for (let i = Math.max(0, last - 5); i <= last; i += 1) {
+          const age = k - i * c.interval;
+          const x = T + 60 + (hazardHash(seed, i) % 1000) / 1000 * (W - 2 * T - 120);
+          const land = surfaceAt(arena, x);
+          const end = land - c.size;
+          const fall = age - c.warn;
+          const fallTime = Math.sqrt(Math.max(0, 2 * (end - T) / c.gravity));
+          if (fall > fallTime + c.linger) continue;
+          if (fall < fallTime) items.push({ warn: true, x, y: land, w: c.size });
+          if (fall < 0) continue;
+          const landed = fall >= fallTime;
+          const y = landed ? end : T + 0.5 * c.gravity * fall * fall;
+          items.push({ style: 'block', id: i, landed, x1: x - c.size / 2, y1: y,
+            x2: x + c.size / 2, y2: y + c.size, solid: true, lethal: !landed, below: y + c.size / 2 });
+        }
+      }
+      return items;
+    }
+
+    function setupOvertime(game, app, online) {
+      const S = GameState.STATES;
+      const { config } = game;
+      const round = { elapsed: 0, hazard: -1, seed: 0 };
+      const point = { x: 0, y: 0 };
+      let bag = [];
+      let lastHazard = -1;
+      let cache = [];
+      let causes = {};
+
+      const overTime = () => round.elapsed - OVERTIME.roundDuration;
+      const items = () => (round.hazard < 0 ? [] :
+        hazardItems(OVERTIME.hazards[round.hazard], overTime(), round.seed, game.arena));
+
+      // Merkezi raunt durumu: mevcut GameState üzerinden türetilir
+      const phase = () => {
+        if (!game.active) return 'WAITING';
+        const s = game.state.is(S.PAUSED) ? game.state.resumeState : game.state.current;
+        if (s === S.READY) return 'ROUND_STARTING';
+        if (s === S.RUNNING) return round.hazard < 0 ? 'ACTIVE' : 'OVERTIME';
+        if (s === S.RESPAWNING) return 'NEXT_ROUND';
+        return 'ROUND_ENDING';
+      };
+
+      /* ---------- Host / yerel: süre ve seçim ---------- */
+      const pickHazard = () => {
+        const forced = OVERTIME.hazards.indexOf(OVERTIME.force);
+        if (forced >= 0) return forced;
+        if (!bag.length) bag = OVERTIME.hazards.map((_, i) => i);
+        const options = bag.length > 1 ? bag.filter((i) => i !== lastHazard) : bag;
+        const choice = options[Math.floor(Math.random() * options.length)];
+        bag = bag.filter((i) => i !== choice);
+        return choice;
+      };
+
+      const update = game.match.update.bind(game.match);
+      game.match.update = (dt) => {
+        if (game.state.is(S.RUNNING)) {
+          round.elapsed += dt;
+          if (OVERTIME.enabled && round.hazard < 0 && overTime() >= 0 &&
+              game.match.pending.length === 0) {
+            round.hazard = lastHazard = pickHazard();
+            round.seed = Math.floor(Math.random() * 1e6);
+          }
+        }
+        update(dt);
+      };
+
+      /* ---------- Fiziksel çarpışma ---------- */
+      const toCollider = (item, i) => {
+        const q = (v) => Math.round(v / 4) * 4;
+        let pts;
+        if (item.r) {
+          const r = item.r * 0.85;
+          pts = Array.from({ length: 8 }, (_, n) =>
+            [q(item.x) + Math.cos(n * TAU / 8) * r, q(item.y) + Math.sin(n * TAU / 8) * r]);
+        } else {
+          const [x1, y1, x2, y2] = [item.x1, item.y1, item.x2, item.y2].map(q);
+          pts = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+        }
+        const key = String(pts);
+        if (cache[i]?.key !== key) {
+          cache[i] = { key, collider: new Collider({
+            id: `tehlike-${i}`, kind: 'platform', material: config.materials.steel,
+            points: pts, hidden: item.hidden || [], corners: pts.map((_, n) => n)
+          }) };
+        }
+        return cache[i].collider;
+      };
+
+      const step = game.physics.step.bind(game.physics);
+      game.physics.step = (dt) => {
+        if (round.hazard >= 0) {
+          const solids = items().filter((item) => item.solid).map(toCollider);
+          game.collisions.setStaticGeometry([...game.arena.colliders, ...solids]);
+        }
+        step(dt);
+      };
+
+      /* ---------- Ölüm kararı ---------- */
+      const touches = (car, item) => {
+        if (item.below !== undefined && car.position.y <= item.below) return false;
+        const test = (lx, ly, radius) => {
+          const p = car.localToWorld(lx, ly, point);
+          const reach = radius + (item.pad ?? 4);
+          if (item.r) return Math.hypot(p.x - item.x, p.y - item.y) <= item.r + reach;
+          const dx = p.x - clamp(p.x, item.x1, item.x2);
+          const dy = p.y - clamp(p.y, item.y1, item.y2);
+          return Math.hypot(dx, dy) <= Math.max(0, reach);
+        };
+        return car.hull.some((h) => test(h.x, h.y, h.radius)) ||
+          car.wheels.some((w) => test(w.localX, w.localMountY + w.length, w.spec.radius));
+      };
+
+      const evaluate = game.judge.evaluate.bind(game.judge);
+      game.judge.evaluate = (cars, dt) => {
+        const verdicts = evaluate(cars, dt);
+        if (round.hazard < 0) return verdicts;
+        const lethal = items().filter((item) => item.lethal);
+        for (const car of cars) {
+          if (car.knockedOut || !lethal.some((item) => touches(car, item))) continue;
+          if (verdicts.some((v) => v.victimId === car.id)) continue;
+          verdicts.push(Object.freeze({
+            time: game.judge.time, attackerId: cars.find((o) => o !== car).id, victimId: car.id,
+            part: 'hazard', x: car.position.x, y: car.position.y, nx: 0, ny: -1,
+            rvx: 0, rvy: 0, closingSpeed: 0, pointSpeed: 0, alignment: 1, impulse: 0,
+            strength: 1, lethal: true, reason: 'overtime'
+          }));
+        }
+        return verdicts;
+      };
+
+      const resetRound = game.resetRound;
+      game.resetRound = () => {
+        round.elapsed = 0;
+        round.hazard = -1;
+        cache = [];
+        causes = {};
+        game.collisions.setStaticGeometry(game.arena.colliders);
+        resetRound();
+      };
+
+      /* ---------- Sonuç yazısı ---------- */
+      const subtitle = () => {
+        const id = game.match.result?.victimId;
+        if (!causes[id] || game.match.result.draw) return;
+        const victim = game.cars.find((car) => car.id === id);
+        game.hud.elements.bannerSub.textContent = `${victim.name} overtime tehlikesine yakalandı`;
+      };
+      const handleKill = game.handleKill.bind(game);
+      game.handleKill = (e) => {
+        if (e.part === 'hazard') causes[e.victimId] = true;
+        handleKill(e);
+        if (game.hud.bannerKey.startsWith('kill')) subtitle();
+      };
+      const showResult = game.hud.showResult.bind(game.hud);
+      game.hud.showResult = (match) => {
+        showResult(match);
+        subtitle();
+      };
+
+      /* ---------- Online: her durum paketi tam bilgiyi taşır ---------- */
+      const send = online.send.bind(online);
+      online.send = (kind, data = {}) => {
+        send(kind, kind === 'snap'
+          ? { ...data, ot: [Math.round(round.elapsed * 1000) / 1000, round.hazard, round.seed] }
+          : data);
+      };
+      const valid = (o) => Array.isArray(o) && o.length === 3 && o.every(Number.isFinite) &&
+        Number.isInteger(o[1]) && o[1] >= -1 && o[1] < OVERTIME.hazards.length;
+      const applyCars = online.applyCars.bind(online);
+      online.applyCars = (a, b, f, extra) => {
+        applyCars(a, b, f, extra);
+        if (!valid(a.ot) || !valid(b.ot)) return;
+        round.elapsed = lerp(a.ot[0], b.ot[0], f) + extra;
+        round.hazard = a.ot[1];
+        round.seed = a.ot[2];
+      };
+
+      /* ---------- Çizim ---------- */
+      const stripes = (ctx, x, y, w, h) => {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        ctx.fillStyle = '#f2c21b';
+        ctx.fillRect(x, y, w, h);
+        ctx.fillStyle = '#15161a';
+        for (let s = x - h; s < x + w; s += 30) {
+          ctx.beginPath();
+          ctx.moveTo(s, y + h);
+          ctx.lineTo(s + h, y);
+          ctx.lineTo(s + h + 15, y);
+          ctx.lineTo(s + 15, y + h);
+          ctx.fill();
+        }
+        ctx.restore();
+      };
+
+      const paint = (ctx) => {
+        if (round.hazard < 0) return;
+        const { width: W, height: H, floorY: F } = game.arena;
+        const t = overTime();
+        const pulse = 0.5 + 0.5 * Math.sin(t * 8);
+        ctx.save();
+        ctx.globalAlpha = 0.05 + 0.07 * pulse;
+        ctx.fillStyle = '#ff1f1f';
+        ctx.fillRect(0, 0, W, H);
+        ctx.globalAlpha = 1;
+        for (const x of [W * 0.15, W * 0.5, W * 0.85]) {
+          fillCircle(ctx, x, 55, 10 + 8 * pulse, '#ff3b2f');
+        }
+        for (const item of items()) {
+          ctx.globalAlpha = 1;
+          if (item.warn) {
+            ctx.globalAlpha = 0.25 + 0.35 * pulse;
+            ctx.fillStyle = '#ff2a1a';
+            ctx.fillRect(item.x - item.w / 2, item.y - 10, item.w, 10);
+            ctx.globalAlpha = 0.08 + 0.08 * pulse;
+            ctx.fillRect(item.x - item.w / 2, 40, item.w, item.y - 40);
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = '#ffd23c';
+            ctx.font = `900 52px ${FONT}`;
+            ctx.textAlign = 'center';
+            ctx.fillText('!', item.x, item.y - 30);
+          } else if (item.style === 'saw') {
+            ctx.strokeStyle = '#777f91';
+            ctx.lineWidth = 16;
+            ctx.beginPath();
+            ctx.moveTo(item.x, 0);
+            ctx.lineTo(item.x, item.y);
+            ctx.stroke();
+            ctx.translate(item.x, item.y);
+            ctx.rotate(item.spin);
+            ctx.fillStyle = '#d7dce6';
+            ctx.beginPath();
+            for (let n = 0; n < 40; n += 1) {
+              const r = n % 2 ? item.r * 0.8 : item.r;
+              ctx.lineTo(Math.cos(n * TAU / 40) * r, Math.sin(n * TAU / 40) * r);
+            }
+            ctx.fill();
+            fillCircle(ctx, 0, 0, item.r * 0.5, '#5b6375');
+            ctx.fillStyle = '#c0392b';
+            ctx.fillRect(-item.r * 0.4, -7, item.r * 0.8, 14);
+            ctx.rotate(-item.spin);
+            ctx.translate(-item.x, -item.y);
+          } else if (item.style === 'lava') {
+            ctx.globalAlpha = 0.9;
+            ctx.fillStyle = '#e8481c';
+            ctx.beginPath();
+            ctx.moveTo(0, H);
+            for (let x = 0; x <= W + 40; x += 40) ctx.lineTo(x, item.y1 + Math.sin(x * 0.03 + t * 3) * 6);
+            ctx.lineTo(W, H);
+            ctx.fill();
+            ctx.fillStyle = '#ffd23c';
+            for (let i = 0; i < 30; i += 1) {
+              const k = (t * 0.5 + i * 0.173) % 1;
+              ctx.globalAlpha = 1 - k;
+              ctx.fillRect((i * 397) % W, item.y1 - k * 70, 6, 6);
+            }
+          } else {
+            const w = item.x2 - item.x1;
+            const h = item.y2 - item.y1;
+            ctx.fillStyle = '#464d5e';
+            ctx.fillRect(item.x1, item.y1, w, h);
+            ctx.strokeStyle = '#c3cbdd';
+            ctx.lineWidth = 6;
+            ctx.strokeRect(item.x1, item.y1, w, h);
+            if (item.style === 'press') stripes(ctx, item.x1, item.y2 - 34, w, 34);
+            else if (item.style === 'block') stripes(ctx, item.x1 + 8, item.y1 + h / 2 - 10, w - 16, 20);
+            else {
+              const edge = item.x1 < 0 ? item.x2 : item.x1;
+              ctx.strokeStyle = '#ff3b2f';
+              ctx.lineWidth = 9;
+              ctx.beginPath();
+              for (let y = 40; y <= F; y += 30) {
+                ctx.lineTo(edge + Math.sin(y * 0.4 + t * 20) * 8, y);
+              }
+              ctx.stroke();
+            }
+          }
+        }
+        ctx.restore();
+      };
+      const drawEffects = game.effects.draw.bind(game.effects);
+      game.effects.draw = (ctx) => {
+        paint(ctx);
+        drawEffects(ctx);
+      };
+
+      /* ---------- HUD, ses, sarsıntı ---------- */
+      const style = document.createElement('style');
+      style.textContent = `
+        #dc-timer { position: fixed; top: 82px; left: 50%; transform: translateX(-50%); z-index: 6;
+          pointer-events: none; padding: 4px 22px; border-radius: 12px; background: rgba(14,16,30,.85);
+          border: 2px solid rgba(255,255,255,.15); font: 900 34px system-ui, sans-serif; color: #fff;
+          font-variant-numeric: tabular-nums; }
+        #dc-timer.orange { color: #ff9f2e; animation: dc-pulse 1s infinite; }
+        #dc-timer.red { color: #ff3b3b; border-color: #ff3b3b; font-size: 46px; animation: dc-pulse .5s infinite; }
+        #dc-over { position: fixed; inset: 0; z-index: 7; pointer-events: none; display: flex;
+          flex-direction: column; align-items: center; justify-content: center; text-align: center;
+          font: italic 900 clamp(48px, 10vw, 120px) system-ui, sans-serif; color: #fff;
+          text-shadow: 0 6px 0 #7a0d0d; animation: dc-flash 2.5s forwards; }
+        #dc-over small { font-size: .35em; color: #ffd23c; }
+        #dc-timer[hidden], #dc-over[hidden] { display: none; }
+        @keyframes dc-pulse { 50% { transform: translateX(-50%) scale(1.12); } }
+        @keyframes dc-flash { 0% { background: rgba(255,0,0,.55); } 30% { background: rgba(255,0,0,.1); }
+          80% { opacity: 1; } 100% { opacity: 0; } }`;
+      document.head.appendChild(style);
+      const timer = document.createElement('div');
+      timer.id = 'dc-timer';
+      const banner = document.createElement('div');
+      banner.id = 'dc-over';
+      timer.hidden = banner.hidden = true;
+      document.body.append(timer, banner);
+
+      const sound = (play) => {
+        const { audio } = app;
+        if (audio.context?.state === 'running') play(audio, audio.context.currentTime);
+      };
+      let lastSecond = 0;
+      let announced = false;
+      let lastBeep = -1;
+      let lastHit = -1;
+
+      const frame = () => {
+        const current = phase();
+        timer.hidden = current === 'WAITING';
+        if (round.hazard < 0 || !game.active) {
+          announced = false;
+          banner.hidden = true;
+          lastBeep = lastHit = -1;
+        }
+        if (current === 'WAITING') return;
+        const second = Math.max(0, Math.ceil(OVERTIME.roundDuration - round.elapsed));
+        const text = round.hazard >= 0 ? 'OVERTIME'
+          : `${String(Math.floor(second / 60)).padStart(2, '0')}:${String(second % 60).padStart(2, '0')}`;
+        if (timer.textContent !== text) timer.textContent = text;
+        timer.className = second <= 10 ? 'red' : second <= 30 ? 'orange' : '';
+        const running = game.state.is(S.RUNNING);
+        if (running && second !== lastSecond && second > 0 && second <= 10) {
+          sound((a) => a.tone({ freq: 900, duration: 0.1, gain: 0.15 }));
+        }
+        lastSecond = second;
+        if (round.hazard < 0 || !running) return;
+        if (!announced) {
+          announced = true;
+          banner.innerHTML = `OVERTIME<small>${OVERTIME.names[round.hazard]}</small>`;
+          banner.hidden = false;
+          game.camera.addShake(config.effects.deathShake * 0.6);
+          sound((a, now) => {
+            for (let i = 0; i < 4; i += 1) {
+              a.tone({ freq: 500, end: 1000, duration: 0.35, type: 'sawtooth', gain: 0.2, at: now + i * 0.4 });
+            }
+          });
+        }
+        const beep = Math.floor(overTime() / 1.6);
+        if (beep > 1 && beep !== lastBeep) {
+          lastBeep = beep;
+          sound((a) => {
+            a.tone({ freq: 220, end: 180, duration: 0.3, type: 'sawtooth', gain: 0.08 });
+            a.noise({ duration: 1.2, gain: 0.08, frequency: 300 });
+          });
+        }
+        for (const item of items()) {
+          if (item.style === 'saw' && item.y + item.r >= game.arena.floorY) {
+            game.effects.spawnSparks(item.x, game.arena.floorY, 0, -1, 2, 0.5);
+          }
+          if (item.landed && item.id > lastHit) {
+            lastHit = item.id;
+            game.effects.dust((item.x1 + item.x2) / 2, item.y2, 12, 1);
+            game.camera.addShake(config.effects.maxShake * 0.7);
+            sound((a) => a.noise({ duration: 0.3, gain: 0.5, frequency: 500 }));
+          }
+        }
+      };
+      const onFrame = game.onFrame;
+      game.onFrame = (dt) => {
+        onFrame?.(dt);
+        frame();
+      };
+    }
+    const online = new OnlineSession(app, game);
+    setupMaps(game, online);
+    setupDeathArena(game, online);
+    setupOvertime(game, app, online);
       })();
   </script>
 </body>
