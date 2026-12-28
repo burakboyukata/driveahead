@@ -5883,44 +5883,52 @@
 
         const app = new App(CONFIG, game);
     app.start();
-
-    /* =====================================================================
-     * ONLINE MULTIPLAYER (Supabase Realtime, host-authoritative)
+	    /* =====================================================================
+     * ONLINE MULTIPLAYER (PeerJS + WebRTC, host-authoritative)
      * ===================================================================== */
-    const SUPABASE_URL = '';        // ör. https://abcdxyz.supabase.co
-    const SUPABASE_ANON_KEY = '';   // yalnızca anon veya publishable anahtar
-
+    // İsteğe bağlı. Boşken PeerJS'in varsayılan STUN/TURN ayarları kullanılır.
+    // Örnek: [{ urls: 'turn:sunucu:443?transport=tcp', username: '...', credential: '...' }]
+    const TURN_SERVERS = [];
     const NET = Object.freeze({
-      library: 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2',
+      library: 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js',
+      prefix: 'driveclash-v1-',
+      protocol: 1,
+      alphabet: 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789',
+      connectMs: 15000,
       snapshotMs: 50,        // 20 Hz durum paketi
       inputKeepAliveMs: 100,
       inputTimeoutMs: 500,
       pingMs: 1000,
       lostMs: 4000,
-      giveUpMs: 20000,
+      rejoinMs: 6000,
+      giveUpMs: 25000,
       interpolationMs: 100,
       maxMessageChars: 1500,
-      maxMessagesPerSecond: 90
+      maxMessagesPerSecond: 200,
+      maxBufferedBytes: 32000
     });
+    const randomBytes = (count) => Array.from(crypto.getRandomValues(new Uint8Array(count)));
 
     class OnlineSession {
       constructor(app, game) {
         this.app = app;
         this.game = game;
-        this.client = null;
         this.attempt = 0;
-        this.busy = false;
         this.matchStates = Object.values(GameState.STATES);
+        this.token = randomBytes(12).map((b) => b.toString(16).padStart(2, '0')).join('');
         this.resetSession();
         this.buildUi();
         this.hookGame();
       }
-
       resetSession() {
         this.role = null;           // 'host' | 'guest' | null (yerel)
         this.code = '';
-        this.channel = null;
-        this.linked = false;
+        this.peer = null;
+        this.conn = null;
+        this.pending = null;        // bekleyen bağlantı isteği
+        this.guestToken = '';
+        this.joined = false;
+        this.busy = false;
         this.inMatch = false;
         this.ready = false;
         this.peerReady = false;
@@ -5930,6 +5938,7 @@
         this.lastSnapshot = 0;
         this.lastInput = 0;
         this.lastRejoin = 0;
+        this.lastSignal = 0;
         this.rejoining = false;
         this.windowStart = 0;
         this.windowCount = 0;
@@ -5944,7 +5953,6 @@
         this.sentAxis = 0;
         this.clearPlayback();
       }
-
       clearPlayback() {
         this.snapshots = [];
         this.events = [];
@@ -5953,9 +5961,7 @@
         this.applied = null;
         this.guestGeneration = null;
       }
-
       /* ---------------- Arayüz ---------------- */
-
       buildUi() {
         const style = document.createElement('style');
         style.textContent = `
@@ -5967,7 +5973,6 @@
           .dc-badge { top: 50px; left: 12px; }
           .dc-toast { bottom: 80px; left: 50%; transform: translateX(-50%); text-align: center; }`;
         document.head.appendChild(style);
-
         const add = (html) => {
           const template = document.createElement('template');
           template.innerHTML = html.trim();
@@ -5975,7 +5980,6 @@
           document.body.appendChild(element);
           return element;
         };
-
         const join = add(`
           <section class="screen" data-screen="join" aria-label="Odaya katıl" hidden>
             <div class="content">
@@ -5989,20 +5993,18 @@
               </div>
             </div>
           </section>`);
-
-        const card = (n, color) => `
+        const card = (n, title, color) => `
           <article class="card" style="--c: var(${color})">
-            <h3>OYUNCU ${n}${n === 1 ? ' (HOST, KIRMIZI)' : ' (MAVİ)'}</h3>
+            <h3>OYUNCU ${n} (${title})</h3>
             <p id="dc-link-${n}"></p><p id="dc-ready-${n}"></p>
           </article>`;
-
         const lobby = add(`
           <section class="screen" data-screen="lobby" aria-label="Lobi" hidden>
             <div class="content">
               <h2>DRIVE CLASH ODA KODU</h2>
               <div id="dc-code" class="dc-code"></div>
               <button type="button" data-action="dc-copy">ODA KODUNU KOPYALA</button>
-              <div class="cards">${card(1, '--p1')}${card(2, '--p2')}</div>
+              <div class="cards">${card(1, 'HOST, KIRMIZI', '--p1')}${card(2, 'MAVİ', '--p2')}</div>
               <p id="dc-status" class="note"></p>
               <p class="note">Online modda A/D veya ← → kullanılabilir.</p>
               <div class="buttons">
@@ -6012,18 +6014,14 @@
               </div>
             </div>
           </section>`);
-
         for (const screen of [join, lobby]) this.app.menus.screens.set(screen.dataset.screen, screen);
-
         this.badge = add('<div class="dc-badge" hidden></div>');
         this.toastBox = add('<div class="dc-toast" role="status" hidden></div>');
-
         const play = document.querySelector('[data-action="play"]');
         play.textContent = 'YEREL OYNA';
         play.insertAdjacentHTML('afterend',
           '<button type="button" data-action="dc-create">ODA OLUŞTUR</button>' +
           '<button type="button" data-action="dc-open-join">ODAYA KATIL</button>');
-
         const $ = (id) => document.getElementById(id);
         this.ui = {
           input: $('dc-input'), joinNote: $('dc-join-note'), code: $('dc-code'), status: $('dc-status'),
@@ -6035,14 +6033,12 @@
           pauseRestart: $('pause-restart-button')
         };
         this.pauseDefaults = [this.ui.pauseTitle.textContent, this.ui.pauseText.textContent];
-
         this.ui.input.addEventListener('input', () => {
           this.ui.input.value = this.ui.input.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
         });
         this.ui.input.addEventListener('keydown', (event) => {
           if (event.key === 'Enter') this.join();
         });
-
         const { menus } = this.app;
         Object.assign(menus.actions, {
           'dc-create': () => this.create(),
@@ -6052,25 +6048,21 @@
           'dc-ready': () => { this.ready = !this.ready; this.ping(); this.renderStatus(); },
           'dc-start': () => this.startHostMatch()
         });
-
         const back = menus.back.bind(menus);
         menus.back = () => {
           if (menus.current === 'join' || menus.current === 'lobby') this.leave();
           else back();
         };
       }
-
       setText(element, text) {
         if (element.textContent !== text) element.textContent = text;
       }
-
       toast(message) {
         this.toastBox.textContent = message;
         this.toastBox.hidden = false;
         clearTimeout(this.toastTimer);
         this.toastTimer = setTimeout(() => { this.toastBox.hidden = true; }, 4500);
       }
-
       async copyCode() {
         try {
           await navigator.clipboard.writeText(this.code);
@@ -6079,225 +6071,290 @@
           this.toast('Kopyalanamadı. Kodu fareyle seçip kopyalayın.');
         }
       }
-
       get peerAlive() {
         return this.lastHeard > 0 && performance.now() - this.lastHeard < NET.lostMs;
       }
-
       renderStatus() {
-        if (!this.role) return;
+        if (!this.role || !this.joined) return;
         const host = this.role === 'host';
+        const open = Boolean(this.conn?.open);
         const alive = this.peerAlive;
-        const own = this.linked ? '🟢 Bağlandı' : '🟡 Bağlanıyor...';
-        const peer = alive ? '🟢 Bağlandı' : this.lastHeard ? '🔴 Bağlantı kesildi' : '⚪ Bekleniyor';
-        const links = host ? [own, peer] : [peer, own];
+        const online = host ? !this.peer.disconnected : open;
+        const own = online ? '🟢 Bağlandı' : '🟡 Bağlanıyor...';
+        const other = alive ? '🟢 Bağlandı' : this.lastHeard ? '🔴 Bağlantı kesildi' : '⚪ Bekleniyor';
+        const links = host ? [own, other] : [other, own];
         const readies = host ? [this.ready, alive && this.peerReady] : [alive && this.peerReady, this.ready];
         links.forEach((text, i) => this.setText(this.ui.links[i], text));
         readies.forEach((value, i) => this.setText(this.ui.readies[i], value ? 'HAZIR' : 'Hazır değil'));
-
         this.ui.readyButton.setAttribute('aria-pressed', String(this.ready));
         this.ui.startButton.hidden = !host;
-        this.ui.startButton.disabled = !(this.linked && alive && this.ready && this.peerReady);
+        this.ui.startButton.disabled = !(open && alive && this.ready && this.peerReady);
         this.setText(this.ui.status, !alive ? 'Rakip bekleniyor...'
           : host ? 'İki oyuncu da hazır olunca başlatın.' : 'Host\'un başlatması bekleniyor.');
-
         this.badge.hidden = false;
-        this.setText(this.badge, !this.linked ? 'Yeniden bağlanılıyor...'
-          : !alive ? 'Rakip bağlantısı yok'
+        this.setText(this.badge, !alive ? 'Rakip bağlantısı yok'
           : `Bağlandı · Ping ${this.rtt === null ? '—' : Math.round(this.rtt)} ms`);
       }
-
       /* ---------------- Bağlantı ---------------- */
-
-      async connectClient() {
-        if (!SUPABASE_URL || !SUPABASE_ANON_KEY) throw new Error('CONFIG');
-        let jwtRole = '';
-        try { jwtRole = JSON.parse(atob(SUPABASE_ANON_KEY.split('.')[1])).role; } catch { /* JWT değil */ }
-        if (SUPABASE_ANON_KEY.startsWith('sb_secret_') || jwtRole === 'service_role') throw new Error('SECRET');
-
-        if (!window.supabase) {
-          await new Promise((resolve, reject) => {
-            const script = document.createElement('script');
-            script.src = NET.library;
-            script.onload = resolve;
-            script.onerror = () => { script.remove(); reject(new Error('LIBRARY')); };
-            document.head.appendChild(script);
-          });
-        }
-        if (!this.client) {
-          // sessionStorage: her sekme ayrı oyuncu sayılır
-          this.client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-            auth: { storage: window.sessionStorage, storageKey: 'drive-clash-auth' },
-            realtime: { params: { eventsPerSecond: 40 } }
-          });
-        }
-        const { data } = await this.client.auth.getSession();
-        if (!data.session) {
-          const { error } = await this.client.auth.signInAnonymously();
-          if (error) throw error;
-        }
+      async loadLibrary() {
+        if (window.Peer) return;
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = NET.library;
+          script.onload = resolve;
+          script.onerror = () => { script.remove(); reject(new Error('LIBRARY')); };
+          document.head.appendChild(script);
+        });
       }
-
-      async rpc(name, args) {
-        const { data, error } = await this.client.rpc(name, args);
-        if (error) throw error;
-        return data;
+      createPeer(id) {
+        const options = TURN_SERVERS.length
+          ? { config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, ...TURN_SERVERS] } }
+          : {};
+        return new Promise((resolve, reject) => {
+          const peer = id ? new window.Peer(id, options) : new window.Peer(options);
+          let opened = false;
+          const fail = (error) => {
+            clearTimeout(timeout);
+            peer.destroy();
+            reject(error);
+          };
+          const timeout = setTimeout(() => fail(new Error('SERVER')), NET.connectMs);
+          peer.on('open', () => {
+            opened = true;
+            clearTimeout(timeout);
+            resolve(peer);
+          });
+          peer.on('error', (error) => {
+            console.warn('PeerJS:', error.type, error);
+            if (!opened) fail(error);
+            else if (peer === this.peer) this.pending?.(error);
+          });
+          peer.on('connection', (conn) => {
+            if (peer === this.peer && this.role === 'host') this.accept(conn);
+            else conn.close();
+          });
+        });
       }
-
       errorText(error) {
         console.warn('Online hata:', error);
-        if (error.message === 'CONFIG') return 'Supabase yapılandırılmamış (SUPABASE_URL / SUPABASE_ANON_KEY).';
-        if (error.message === 'SECRET') return 'Gizli anahtar kullanılamaz! Anon/publishable anahtar girin.';
-        return 'Bağlantı başarısız. İnternet ve Supabase ayarlarını kontrol edin.';
+        const key = error.type || error.message;
+        return {
+          'peer-unavailable': 'Oda mevcut değil.',
+          full: 'Oda dolu.',
+          started: 'Oda zaten başlamış.',
+          version: 'Oyun sürümleri farklı. İki taraf da sayfayı yenilesin.',
+          LIBRARY: 'PeerJS kütüphanesi yüklenemedi. İnternet veya reklam engelleyiciyi kontrol edin.',
+          TIMEOUT: 'Bağlantı kurulamadı. Ağ veya güvenlik duvarı engelliyor olabilir (TURN gerekebilir).',
+          SERVER: 'Eşleştirme sunucusuna ulaşılamadı.',
+          network: 'Eşleştirme sunucusuna ulaşılamadı.',
+          'server-error': 'Eşleştirme sunucusu hata verdi.',
+          'socket-error': 'Eşleştirme sunucusuna ulaşılamadı.',
+          'socket-closed': 'Eşleştirme sunucusu bağlantıyı kapattı.',
+          'browser-incompatible': 'Bu tarayıcı WebRTC desteklemiyor.'
+        }[key] || 'Bağlantı başarısız.';
       }
-
-      async openChannel() {
-        await this.client.realtime.setAuth();
-        const channel = this.client.channel(`dc:${this.code}`, {
-          config: { private: true, broadcast: { self: false, ack: false } }
-        });
-        this.channel = channel;
-        channel.on('broadcast', { event: 'm' }, ({ payload }) => {
-          if (channel === this.channel) this.receive(payload);
-        });
-        await new Promise((resolve, reject) => {
-          const timeout = setTimeout(() => reject(new Error('TIMEOUT')), 10000);
-          channel.subscribe((status, error) => {
-            if (channel !== this.channel) return;
-            this.linked = status === 'SUBSCRIBED';
-            if (this.linked) {
-              clearTimeout(timeout);
-              resolve();
-            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-              clearTimeout(timeout);
-              reject(error || new Error(status));
-            }
-            this.renderStatus();
-          });
-        });
-      }
-
-      async rejoin() {
-        if (this.rejoining) return;
-        this.rejoining = true;
-        const attempt = this.attempt;
-        try {
-          const old = this.channel;
-          this.channel = null;
-          if (old) await this.client.removeChannel(old);
-          if (attempt === this.attempt) await this.openChannel();
-        } catch (error) {
-          console.warn('Yeniden bağlanılamadı:', error);
-        }
-        if (attempt === this.attempt) this.rejoining = false;
-      }
-
       async create() {
         if (this.busy || this.role) return;
         this.busy = true;
         const attempt = ++this.attempt;
-        this.toast('Bağlanıyor...');
+        this.toast('Oda oluşturuluyor...');
         try {
-          await this.connectClient();
-          const code = await this.rpc('dc_create_room');
+          await this.loadLibrary();
+          let peer = null;
+          let code = '';
+          for (let i = 0; i < 5 && !peer; i += 1) {
+            code = randomBytes(6).map((b) => NET.alphabet[b % NET.alphabet.length]).join('');
+            try {
+              peer = await this.createPeer(NET.prefix + code);
+            } catch (error) {
+              if (error.type !== 'unavailable-id' || i === 4) throw error;
+            }
+          }
           if (attempt !== this.attempt || this.game.active) {
-            await this.rpc('dc_leave_room', { p_code: code });
+            peer.destroy();
           } else {
-            await this.enterRoom('host', code);
+            this.role = 'host';
+            this.code = code;
+            this.peer = peer;
+            this.enterLobby();
           }
         } catch (error) {
-          if (attempt === this.attempt) this.leave(this.errorText(error));
+          if (attempt === this.attempt) this.toast(this.errorText(error));
         }
-        this.busy = false;
+        if (attempt === this.attempt) this.busy = false;
       }
-
       async join() {
         if (this.busy || this.role) return;
         const code = this.ui.input.value.trim().toUpperCase();
         if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code)) {
-          this.ui.joinNote.textContent = 'Oda mevcut değil: 6 karakterlik kodu kontrol edin.';
+          this.ui.joinNote.textContent = 'Geçersiz kod: 6 karakteri kontrol edin.';
           return;
         }
         this.busy = true;
         const attempt = ++this.attempt;
         this.ui.joinNote.textContent = 'Bağlanıyor...';
         try {
-          await this.connectClient();
-          const result = await this.rpc('dc_join_room', { p_code: code });
-          if (attempt !== this.attempt) {
-            if (result === 'ok') await this.rpc('dc_leave_room', { p_code: code });
-          } else if (result === 'ok') {
-            await this.enterRoom('guest', code);
-            if (this.role) this.toast('Odaya başarıyla bağlandınız.');
+          await this.loadLibrary();
+          const peer = await this.createPeer();
+          if (attempt !== this.attempt || this.game.active) {
+            peer.destroy();
           } else {
-            this.ui.joinNote.textContent = {
-              not_found: 'Oda mevcut değil.', full: 'Oda dolu.', started: 'Oda zaten başlamış.',
-              same_player: 'Bu odanın sahibi sizsiniz.'
-            }[result] || 'Bağlantı başarısız.';
+            this.role = 'guest';
+            this.code = code;
+            this.peer = peer;
+            await this.connectToHost();
+            if (attempt === this.attempt) {
+              this.enterLobby();
+              this.toast('Odaya başarıyla bağlandınız.');
+            }
           }
         } catch (error) {
           if (attempt === this.attempt) {
-            this.ui.joinNote.textContent = this.errorText(error);
-            if (this.role) this.leave(this.errorText(error));
+            const message = this.errorText(error);
+            this.peer?.destroy();
+            this.resetSession();
+            this.ui.joinNote.textContent = message;
           }
         }
-        this.busy = false;
+        if (attempt === this.attempt) this.busy = false;
       }
-
-      async enterRoom(role, code) {
-        const attempt = this.attempt;
-        this.role = role;
-        this.code = code;
-        this.ui.code.textContent = code;
+      /** Misafir: host'un "welcome" veya "reject" yanıtını bekler */
+      connectToHost() {
+        return new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => done(new Error('TIMEOUT')), NET.connectMs);
+          const done = (error) => {
+            clearTimeout(timeout);
+            if (this.pending === done) this.pending = null;
+            if (error) reject(error);
+            else resolve();
+          };
+          this.pending = done;
+          this.conn = this.peer.connect(NET.prefix + this.code, {
+            reliable: true,
+            serialization: 'json',
+            metadata: { token: this.token, v: NET.protocol }
+          });
+          this.bindConnection(this.conn);
+        });
+      }
+      /** Host: gelen bağlantıyı kabul eder veya reddeder */
+      accept(conn) {
+        conn.on('error', (error) => console.warn(error));
+        conn.on('open', () => {
+          if (this.role !== 'host' || conn.peerConnection === null) return;
+          const token = conn.metadata?.token;
+          const same = token === this.guestToken;
+          let reason = '';
+          if (conn.metadata?.v !== NET.protocol || typeof token !== 'string') reason = 'version';
+          else if (this.guestToken && !same && this.peerAlive) reason = 'full';
+          else if (this.inMatch && !same) reason = 'started';
+          if (reason) {
+            conn.send({ k: 'reject', reason });
+            setTimeout(() => conn.close(), 1000);
+            return;
+          }
+          const old = this.conn;
+          this.conn = conn;
+          old?.close();
+          if (!same) {
+            this.ready = false;
+            this.peerReady = false;
+          }
+          this.guestToken = token;
+          this.remoteSeq = 0;
+          this.remoteThrottle = 0;
+          this.lastHeard = performance.now();
+          this.bindConnection(conn);
+          this.send('welcome');
+          this.ping();
+          this.renderStatus();
+        });
+      }
+      bindConnection(conn) {
+        conn.on('data', (data) => {
+          if (conn === this.conn) this.receive(data);
+        });
+        const lost = () => {
+          if (conn !== this.conn || !this.lastHeard) return;
+          this.lastHeard = Math.max(1, Math.min(this.lastHeard, performance.now() - NET.lostMs - 1));
+        };
+        conn.on('close', lost);
+        conn.on('error', (error) => {
+          console.warn(error);
+          lost();
+        });
+      }
+      enterLobby() {
+        this.joined = true;
+        this.ui.code.textContent = this.code;
         this.app.menus.show('lobby');
-        this.renderStatus();
-        await this.openChannel();
-        if (attempt !== this.attempt) return;
         this.timer = setInterval(() => this.tick(), NET.snapshotMs);
         this.ping();
+        this.renderStatus();
       }
-
-      leave(message) {
-        const { channel, code, client, linked } = this;
+      async rejoin() {
+        this.rejoining = true;
+        this.lastRejoin = performance.now();
+        const attempt = this.attempt;
+        try {
+          const old = this.conn;
+          this.conn = null;
+          old?.close();
+          if (this.peer.destroyed) {
+            const peer = await this.createPeer();
+            if (attempt !== this.attempt) {
+              peer.destroy();
+              return;
+            }
+            this.peer = peer;
+          } else if (this.peer.disconnected) {
+            this.peer.reconnect();
+            throw new Error('SERVER');
+          }
+          await this.connectToHost();
+        } catch (error) {
+          console.warn('Yeniden bağlanılamadı:', error);
+          if (attempt === this.attempt && ['full', 'started', 'version'].includes(error.message)) {
+            this.leave(this.errorText(error));
+          }
+        }
+        if (attempt === this.attempt) this.rejoining = false;
+      }
+      leave(message, immediate = false) {
+        const { peer, conn, pending } = this;
         const wasOnline = Boolean(this.role);
         this.attempt += 1;
         clearInterval(this.timer);
-        if (wasOnline) {
-          const goodbye = linked && channel
-            ? channel.send({ type: 'broadcast', event: 'm', payload: { k: 'bye' } })
-            : Promise.resolve();
-          Promise.resolve(goodbye)
-            .then(() => channel && client.removeChannel(channel))
-            .then(() => client.rpc('dc_leave_room', { p_code: code }))
-            .catch((error) => console.warn('Oda temizlenemedi:', error));
-        }
+        if (conn?.open) conn.send({ k: 'bye' });
         this.resetSession();
-
-        const { ui } = this;
+        pending?.(new Error('CANCEL'));
+        if (peer) {
+          if (immediate) peer.destroy();
+          else setTimeout(() => peer.destroy(), 300);   // veda mesajı gidebilsin
+        }
         this.badge.hidden = true;
-        [ui.pauseTitle.textContent, ui.pauseText.textContent] = this.pauseDefaults;
-        ui.pauseRestart.hidden = false;
-        this.game.elements.resumeButton.hidden = false;
-        this.game.elements.restartButton.hidden = false;
-        if (this.game.active) this.game.stopMatch();
+        this.restoreOverlays();
+        if (wasOnline && this.game.active) this.game.stopMatch();
         this.app.audio.setDucked(false);
         this.app.ui.setInMatch(false);
         this.app.menus.show('main');
         if (message) this.toast(message);
       }
-
-      /* ---------------- Mesajlaşma ---------------- */
-
-      send(kind, data = {}) {
-        if (!this.linked || !this.channel) return;
-        this.channel.send({ type: 'broadcast', event: 'm', payload: { ...data, k: kind } });
+      restoreOverlays() {
+        const { ui, game } = this;
+        [ui.pauseTitle.textContent, ui.pauseText.textContent] = this.pauseDefaults;
+        ui.pauseRestart.hidden = false;
+        game.elements.resumeButton.hidden = false;
+        game.elements.restartButton.hidden = false;
       }
-
+      /* ---------------- Mesajlaşma ---------------- */
+      send(kind, data = {}) {
+        if (this.conn?.open) this.conn.send({ ...data, k: kind });
+      }
       ping() {
         this.lastPing = performance.now();
         this.send('ping', { ts: this.lastPing, ready: this.ready, m: this.inMatch });
       }
-
       receive(message) {
         const now = performance.now();
         if (now - this.windowStart > 1000) {
@@ -6305,61 +6362,70 @@
           this.windowCount = 0;
         }
         if (++this.windowCount > NET.maxMessagesPerSecond) return;
-        if (!message || JSON.stringify(message).length > NET.maxMessageChars) return;
-
+        if (!message || typeof message !== 'object' ||
+            JSON.stringify(message).length > NET.maxMessageChars) return;
         const { k } = message;
+        const host = this.role === 'host';
         if (k === 'bye') {
-          if (this.role === 'host') this.dropGuest('Rakip ayrıldı.');
+          if (host) this.dropGuest('Rakip ayrıldı.');
           else this.leave('Host ayrıldı. Maç sonlandırıldı.');
           return;
         }
+        if (k === 'reject' && !host) {
+          this.pending?.(new Error(message.reason));
+          return;
+        }
         this.lastHeard = now;
-
-        if (k === 'ping') {
+        if (k === 'welcome' && !host) {
+          this.pending?.();
+        } else if (k === 'ping') {
           this.peerReady = message.ready === true;
           this.send('pong', { ts: message.ts });
-          if (this.role === 'guest' && this.inMatch && message.m === false) this.toLobby();
+          if (!host && this.inMatch && message.m === false) this.toLobby();
         } else if (k === 'pong') {
           if (Number.isFinite(message.ts)) this.rtt = now - message.ts;
-        } else if (k === 'input' && this.role === 'host') {
+        } else if (k === 'input' && host) {
           const { v, seq } = message;
           if (![-1, 0, 1].includes(v) || !Number.isSafeInteger(seq) || seq <= this.remoteSeq) return;
           this.remoteSeq = seq;
           this.remoteThrottle = v;
           this.remoteInputAt = now;
-        } else if (k === 'snap' && this.role === 'guest') {
+        } else if (k === 'snap' && !host) {
           this.receiveSnapshot(message, now);
-        } else if (k === 'ev' && this.role === 'guest' && this.inMatch) {
+        } else if (k === 'ev' && !host && this.inMatch) {
           if (Number.isFinite(message.t) && message.e && this.events.length < 40) this.events.push(message);
         }
         this.renderStatus();
       }
-
       tick() {
         const now = performance.now();
+        const host = this.role === 'host';
         if (now - this.lastPing >= NET.pingMs) this.ping();
-        if (this.inMatch && this.role === 'host' && now - this.lastSnapshot >= NET.snapshotMs - 5) {
-          this.sendSnapshot();
+        if (this.peer.disconnected && !this.peer.destroyed && now - this.lastSignal > 5000) {
+          this.lastSignal = now;
+          this.peer.reconnect();
         }
-        if (this.inMatch && this.role === 'guest' && now - this.lastInput >= NET.inputKeepAliveMs) {
-          this.sendInput(this.localAxis());
+        if (host && this.peer.destroyed && !this.conn?.open) {
+          this.leave('Eşleştirme bağlantısı kapandı. Yeni oda oluşturun.');
+          return;
         }
-        if (!this.linked && now - this.lastRejoin > 8000) {
-          if (this.lastRejoin) this.rejoin();
-          this.lastRejoin = now;
+        if (this.inMatch && host && now - this.lastSnapshot >= NET.snapshotMs - 5) this.sendSnapshot();
+        if (this.inMatch && !host && now - this.lastInput >= NET.inputKeepAliveMs) {
+          this.sendInput(this.localMenu ? 0 : this.localAxis());
         }
-        if (this.linked) this.lastRejoin = 0;
-
         const silent = this.lastHeard ? now - this.lastHeard : 0;
         if (silent > NET.giveUpMs) {
-          if (this.role === 'host') this.dropGuest('Rakibin bağlantısı koptu.');
-          else this.leave('Host ile bağlantı kurulamadı. Maç sonlandırıldı.');
+          if (host) this.dropGuest('Rakibin bağlantısı koptu.');
+          else this.leave('Host ile bağlantı koptu. Maç sonlandırıldı.');
           return;
+        }
+        if (!host && !this.rejoining && silent > NET.lostMs &&
+            now - this.lastRejoin > NET.rejoinMs) {
+          this.rejoin();
         }
         if (this.inMatch) this.watchPeer(silent > NET.lostMs);
         this.renderStatus();
       }
-
       /** Kopmada host maçı dondurur; skor ve fizik durumu korunur */
       watchPeer(lost) {
         if (lost === this.waiting) return;
@@ -6375,61 +6441,44 @@
           game.togglePause();
         }
       }
-
-      async dropGuest(message) {
+      dropGuest(message) {
+        const conn = this.conn;
+        this.conn = null;
+        conn?.close();
+        this.guestToken = '';
         this.lastHeard = 0;
+        this.rtt = null;
         this.peerReady = false;
         this.remoteThrottle = 0;
-        this.remoteSeq = 0;
         this.waiting = false;
         if (this.inMatch) this.toLobby();
         this.toast(message);
         this.renderStatus();
-        try {
-          await this.rpc('dc_kick_guest', { p_code: this.code });
-        } catch (error) {
-          console.warn(error);
-        }
       }
-
       /* ---------------- Maç geçişleri ---------------- */
-
-      async startHostMatch() {
-        if (this.busy || this.role !== 'host' || !this.peerAlive || !this.ready || !this.peerReady) return;
-        this.busy = true;
-        const attempt = this.attempt;
-        try {
-          await this.rpc('dc_set_started', { p_code: this.code, p_started: true });
-          if (attempt === this.attempt && this.peerAlive) {
-            this.inMatch = true;
-            this.app.startMatch();
-            this.sendSnapshot();
-          }
-        } catch (error) {
-          this.toast(this.errorText(error));
-        }
-        this.busy = false;
+      startHostMatch() {
+        if (this.role !== 'host' || this.inMatch || !this.conn?.open ||
+            !this.peerAlive || !this.ready || !this.peerReady) return;
+        this.inMatch = true;
+        this.app.startMatch();
+        this.sendSnapshot();
       }
-
       toLobby() {
         this.inMatch = false;
         this.ready = false;
         this.waiting = false;
         this.localMenu = false;
         this.clearPlayback();
+        this.restoreOverlays();
         this.game.stopMatch();
+        this.app.audio.setDucked(false);
         this.app.ui.setInMatch(false);
         this.app.menus.show('lobby');
-        if (this.role === 'host') {
-          this.rpc('dc_set_started', { p_code: this.code, p_started: false })
-            .catch((error) => console.warn(error));
-        }
         this.ping();
       }
-
       /* ---------------- Host: durum gönderimi ---------------- */
-
       sendSnapshot() {
+        if ((this.conn?.dataChannel?.bufferedAmount || 0) > NET.maxBufferedBytes) return;
         const { match, state, scoreboard, cars } = this.game;
         const round = (value) => Math.round(value * 1000) / 1000;
         this.lastSnapshot = performance.now();
@@ -6446,9 +6495,7 @@
           ].map(round))
         });
       }
-
       /* ---------------- Guest: alma ve oynatma ---------------- */
-
       isValidSnapshot(s) {
         const number = (v) => Number.isFinite(v) && Math.abs(v) < 1e7;
         const ids = this.game.scoreboard.ids;
@@ -6463,9 +6510,8 @@
           (s.res === null || (ids.includes(s.res?.attackerId) && ids.includes(s.res?.victimId))) &&
           (s.s !== 'match_over' || s.sc.some((v) => v >= target));
       }
-
       receiveSnapshot(snapshot, now) {
-        if (!this.isValidSnapshot(snapshot)) return;
+        if (!this.joined || !this.isValidSnapshot(snapshot)) return;
         if (this.latest && snapshot.t <= this.latest.t) return;
         if (!this.inMatch) {
           if (this.game.active) return;
@@ -6479,36 +6525,30 @@
         this.snapshots.push(snapshot);
         if (this.snapshots.length > 30) this.snapshots.shift();
       }
-
       localAxis() {
         const { input, config } = this.game;
         const sum = config.players.reduce(
           (total, { keys }) => total + input.getAxis(keys.left, keys.right), 0);
         return document.hidden ? 0 : clamp(sum, -1, 1);
       }
-
       sendInput(value) {
         this.sentAxis = value;
         this.lastInput = performance.now();
         this.send('input', { v: value, seq: ++this.seq });
       }
-
       guestStep(dt) {
         const { game } = this;
         const axis = this.localMenu ? 0 : this.localAxis();
         if (axis !== this.sentAxis) this.sendInput(axis);
-
         if (this.latest) {
           const target = this.latest.t + (performance.now() - this.latestAt) - NET.interpolationMs;
           if (this.playTime === null || Math.abs(target - this.playTime) > 250) this.playTime = target;
           else this.playTime += dt * 1000 + (target - this.playTime) * 0.02;
-
           const list = this.snapshots;
           while (list.length > 1 && list[1].t <= this.playTime) list.shift();
           const a = list[0];
           const b = list[1] && list[1].g === a.g ? list[1] : null;
           if (a !== this.applied) this.applyMatch(a);
-
           const f = b ? clamp((this.playTime - a.t) / (b.t - a.t), 0, 1) : 0;
           const extra = !list[1] && a.s === 'running' ? clamp((this.playTime - a.t) / 1000, 0, 0.1) : 0;
           this.applyCars(a, b || a, f, extra);
@@ -6519,7 +6559,6 @@
             this.playEvent(this.events.shift());
           }
         }
-
         if (!game.state.is(GameState.STATES.PAUSED)) {
           for (const view of game.views) view.update(dt, game.effects);
           if (game.state.is(GameState.STATES.MATCH_OVER)) {
@@ -6531,7 +6570,6 @@
         }
         game.input.endStep();
       }
-
       applyMatch(s) {
         const { game } = this;
         const { match, state, scoreboard } = game;
@@ -6549,7 +6587,6 @@
         match.result = s.res;
         match.resetDone = s.rd === true;
         s.sc.forEach((score, i) => { scoreboard.scores[i] = score; });
-
         if (previous !== s.s) {
           if (s.s === 'ready' && previous !== 'paused') game.camera.startIntro();
           if (s.s === 'match_over') this.app.audio.play('win');
@@ -6558,7 +6595,6 @@
         }
         game.syncHud();
       }
-
       applyCars(a, b, f, extra) {
         this.game.cars.forEach((car, i) => {
           const from = a.c[i];
@@ -6588,7 +6624,6 @@
           }
         });
       }
-
       playEvent({ type, e }) {
         const { game } = this;
         const ids = game.scoreboard.ids;
@@ -6602,7 +6637,6 @@
           game.collisions.emit('headHit', { ...e, color: game.getView(e.victimId).car.color });
         }
       }
-
       refreshOverlay() {
         const { ui, game } = this;
         const { pauseOverlay, resumeButton, pauseButton } = game.elements;
@@ -6614,21 +6648,17 @@
         resumeButton.hidden = hostPaused;
         pauseButton.disabled = false;
       }
-
       /* ---------------- Mevcut oyuna bağlanma ---------------- */
-
       hookGame() {
         const { game, app } = this;
         const original = {};
         for (const name of ['fixedUpdate', 'applyPlayerInput', 'togglePause', 'pause', 'resetRound']) {
           original[name] = game[name].bind(game);
         }
-
         game.fixedUpdate = (dt) => {
           if (this.role === 'guest') this.guestStep(dt);
           else original.fixedUpdate(dt);
         };
-
         game.applyPlayerInput = () => {
           if (this.role !== 'host') {
             original.applyPlayerInput();
@@ -6639,7 +6669,6 @@
           game.cars[0].setThrottle(enabled ? this.localAxis() : 0);
           game.cars[1].setThrottle(enabled && fresh ? this.remoteThrottle : 0);
         };
-
         game.togglePause = () => {
           if (this.role === 'guest') {
             if (!game.active) return;
@@ -6649,16 +6678,13 @@
             original.togglePause();
           }
         };
-
         game.pause = () => {
           if (this.role !== 'guest') original.pause();
         };
-
         game.resetRound = () => {
           if (this.role === 'host') this.generation += 1;
           original.resetRound();
         };
-
         const forward = (type, e) => {
           if (this.role === 'host' && this.inMatch) {
             this.send('ev', { t: Math.round(performance.now()), type, e });
@@ -6674,24 +6700,23 @@
         game.state.subscribe(() => {
           if (this.role === 'host' && this.inMatch) this.sendSnapshot();
         });
-
         const openMainMenu = app.openMainMenu.bind(app);
         app.openMainMenu = () => {
           if (this.role) this.leave();
           else openMainMenu();
         };
-
         document.addEventListener('visibilitychange', () => {
           if (this.role === 'guest' && document.hidden) this.sendInput(0);
         });
         window.addEventListener('pagehide', () => {
-          if (this.role) this.leave();
+          if (this.role) this.leave('', true);
         });
       }
     }
-
     new OnlineSession(app, game);
-  })();
+    
+
+      })();
   </script>
 </body>
 </html>
